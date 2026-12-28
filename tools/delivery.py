@@ -1,0 +1,303 @@
+"""可信 main 工作流的发布、补跑与镜像。只接受本项目固定的仓库对。"""
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+SOURCE = "shiyi-work/skills"
+TARGET = "shiyi-log/skills"
+IDS = {SOURCE: 1503371727, TARGET: 1495808016}
+MAIN = "refs/heads/main"
+VERSION = re.compile(r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-beta\.[1-9]\d*)?", re.ASCII)
+SHA = re.compile(r"[a-f0-9]{40}")
+FIELDS = ("tag_name", "name", "body", "prerelease")
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def run(*args, token="", data=None):
+    env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "MIRROR_TOKEN")}
+    if token:
+        env["GH_TOKEN"] = token
+    return subprocess.run(args, input=data, stdout=subprocess.PIPE, check=True, env=env, timeout=90).stdout
+
+
+def git(*args):
+    return run("git", *args).decode().strip()
+
+
+def retry(operation):
+    # 仅重试传输错误，每次写操作都由外层函数先回读远端，语义冲突直接失败。
+    for attempt in range(3):
+        try:
+            return operation()
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            if attempt == 2:
+                raise
+            time.sleep(2 ** attempt)
+
+
+class Repository:
+    def __init__(self, name, token):
+        self.name = name
+        self.url = f"https://github.com/{name}.git"
+        self.token = token
+        self.read_token = token or os.environ["GH_TOKEN"]
+        info = self.api("")
+        require(info["full_name"] == name and info["id"] == IDS[name]
+                and info["visibility"] == "public" and not info["archived"]
+                and info["default_branch"] == "main", f"{name} 身份、可见性或默认分支不符")
+        if name == SOURCE:
+            require(info.get("parent", {}).get("id") == IDS[TARGET], "Fork 关系已变化")
+
+    def api(self, path, method="GET", body=None):
+        endpoint = "repos/" + self.name + path
+        if method == "GET":
+            return json.loads(retry(lambda: run("gh", "api", endpoint, token=self.read_token)))
+        self.writable()
+        return json.loads(run("gh", "api", endpoint, "--method", method, "--input", "-",
+                              token=self.token, data=json.dumps(body).encode()))
+
+    def writable(self):
+        require(self.token, f"{self.name} 尚未配置专用镜像 App，请检查写入授权或由组织镜像服务补跑")
+
+    def ref(self, name):
+        data = retry(lambda: git("ls-remote", "--refs", self.url, name))
+        if not data:
+            return None
+        oid, ref = data.split()
+        require(ref == name and SHA.fullmatch(oid), "远端引用异常")
+        return oid
+
+    def fetch(self, name):
+        retry(lambda: git("fetch", "--quiet", "--no-tags", self.url, name))
+        return git("rev-parse", "FETCH_HEAD")
+
+    def push(self, oid, ref):
+        self.writable()
+        # 不保存凭据，不跟随其他标签。普通推送拒绝非快进和已有标签冲突。
+        run("git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential",
+            "push", "--no-follow-tags", self.url, f"{oid}:{ref}", token=self.token)
+
+    def release(self, version):
+        pages = json.loads(retry(lambda: run("gh", "api", f"repos/{self.name}/releases?per_page=100",
+                                             "--paginate", "--slurp", token=self.read_token)))
+        matches = [row for page in pages for row in page if row["tag_name"] == version]
+        require(len(matches) <= 1, f"{self.name} 存在同名发布或草稿")
+        return matches[0] if matches else None
+
+    def download(self, asset):
+        return retry(lambda: run("gh", "api", f"repos/{self.name}/releases/assets/{asset['id']}",
+                                 "-H", "Accept: application/octet-stream", token=self.read_token))
+
+    def upload(self, version, file):
+        self.writable()
+        run("gh", "release", "upload", version, str(file), "--repo", self.name, token=self.token)
+
+
+def ancestor(old, new):
+    result = subprocess.run(["git", "merge-base", "--is-ancestor", old, new], check=False)
+    require(result.returncode in (0, 1), "无法确定提交关系")
+    return result.returncode == 0
+
+
+def sync_main(source, target):
+    def advance():
+        for _ in range(3):
+            head = source.fetch(MAIN)
+            old = target.fetch(MAIN)
+            if old != head:
+                require(ancestor(old, head), "个人 main 领先或分叉，保留独有提交，停止同步")
+                if source.ref(MAIN) != head:
+                    continue
+                require(target.ref(MAIN) == old, "个人 main 在预检后发生变化")
+                target.push(head, MAIN)
+            if target.ref(MAIN) == head and source.ref(MAIN) == head:
+                print(f"main 已对齐 {head}")
+                return head
+        raise ValueError("main 持续变化，需从最新基线补跑")
+    return retry(advance)
+
+
+def tag_ref(version):
+    require(VERSION.fullmatch(version), "版本须为 vX.Y.Z 或 vX.Y.Z-beta.N")
+    return "refs/tags/" + version
+
+
+def tag_commit(oid):
+    return git("rev-parse", "--verify", oid + "^{commit}")
+
+
+def ensure_tag(repo, ref, oid):
+    def create():
+        current = repo.ref(ref)
+        if current is None:
+            repo.push(oid, ref)
+        require(repo.ref(ref) == oid, f"{repo.name} 的 {ref} 对象冲突或写入未确认")
+    retry(create)
+
+
+def verify_files(version, commit, files):
+    name = f"skills-{version}.zip"
+    require(set(files) == {"SHA256SUMS", name}, "附件清单不一致")
+    digest = hashlib.sha256(files[name]).hexdigest()
+    require(files["SHA256SUMS"].decode("ascii").split() == [digest, name], "SHA256SUMS 校验失败")
+    with zipfile.ZipFile(io.BytesIO(files[name])) as package:
+        require(package.comment == commit.encode() and package.testzip() is None, "ZIP 提交或完整性不符")
+        prefix = f"skills-{version}/"
+        # 早期正式包没有内嵌清单，仍须验证原始 ZIP 提交、逐文件内容及外部校验值。
+        if prefix + "RELEASE.json" in package.namelist():
+            manifest = json.loads(package.read(prefix + "RELEASE.json"))
+            require(manifest["version"] == version and manifest["commit"] == commit, "发行清单不符")
+            hashes = {p[len(prefix):]: hashlib.sha256(package.read(p)).hexdigest()
+                      for p in package.namelist() if p.startswith(prefix + "skills/") and not p.endswith("/")}
+            require(hashes and hashes == manifest["files"], "技能文件与清单不一致")
+    print(f"{version} {commit} {name} SHA256 {digest}")
+
+
+def read_assets(repo, release):
+    files = {}
+    for asset in release["assets"]:
+        name = asset["name"]
+        require(name in ("SHA256SUMS", f"skills-{release['tag_name']}.zip")
+                and name not in files and asset["state"] == "uploaded", "附件重名、异常或上传未完成")
+        content = repo.download(asset)
+        require(len(content) == asset["size"] and
+                asset["digest"] == "sha256:" + hashlib.sha256(content).hexdigest(), f"{name} 摘要不符")
+        files[name] = content
+    return files
+
+
+def metadata(row):
+    return {key: row[key] for key in FIELDS}
+
+
+def publish(repo, spec, files, commit, oid, latest, author):
+    version = spec["tag_name"]
+    ref = tag_ref(version)
+    verify_files(version, commit, files)
+
+    def step():
+        require(repo.ref(ref) == oid, f"{version} 标签发生变化")
+        row = repo.release(version)
+        if not row:
+            row = repo.api("/releases", "POST", dict(spec, draft=True, target_commitish=commit))
+        require(metadata(row) == spec, "发布标题、说明或预发布状态冲突")
+        actual = read_assets(repo, row)
+        require(all(files[k] == b for k, b in actual.items()), "已有附件冲突，拒绝覆盖")
+        if row["draft"]:
+            require(row["author"]["login"] == author, "同名草稿归属不同，保留草稿并停止")
+            with tempfile.TemporaryDirectory() as tmp:
+                for name in sorted(files.keys() - actual.keys()):
+                    file = Path(tmp) / name
+                    file.write_bytes(files[name])
+                    repo.upload(version, file)
+            draft = repo.release(version)
+            require(draft and draft["draft"] and draft["id"] == row["id"]
+                    and metadata(draft) == spec and read_assets(repo, draft) == files
+                    and repo.ref(ref) == oid, "发布前复核失败，保留草稿")
+            repo.api(f"/releases/{draft['id']}", "PATCH",
+                     {"draft": False, "make_latest": "true" if latest else "false"})
+        final = repo.release(version)
+        require(final and not final["draft"] and final["published_at"] and final["id"] == row["id"]
+                and metadata(final) == spec and read_assets(repo, final) == files
+                and repo.ref(ref) == oid, "发布后回读失败")
+        print(final["html_url"])
+    retry(step)
+
+
+def sync_release(source, target, version, expected, author):
+    ref = tag_ref(version)
+    head = sync_main(source, target)
+    oid = source.fetch(ref)
+    commit = tag_commit(oid)
+    require((not expected or commit == expected) and ancestor(commit, head), "标签与发布提交或 main 历史不符")
+    row = source.release(version)
+    require(row and row["published_at"] and not row["draft"], "组织版本尚未发布")
+    files = read_assets(source, row)
+    verify_files(version, commit, files)
+    require(source.ref(ref) == oid, "组织标签发生变化")
+    ensure_tag(target, ref, oid)
+    latest = not row["prerelease"] and source.api("/releases/latest")["tag_name"] == version
+    publish(target, metadata(row), files, commit, oid, latest, author)
+    final = source.release(version)
+    require(final and not final["draft"] and metadata(final) == metadata(row) and read_assets(source, final) == files
+            and source.ref(ref) == target.ref(ref) == oid, "组织版本在镜像过程中发生变化")
+    sync_main(source, target)
+
+
+def context():
+    require(os.environ.get("GITHUB_REPOSITORY") == SOURCE
+            and os.environ.get("GITHUB_REPOSITORY_ID") == str(IDS[SOURCE])
+            and os.environ.get("GITHUB_REF") == MAIN, "只允许组织仓库 main 执行")
+    return Repository(SOURCE, os.environ["GH_TOKEN"])
+
+
+def preflight(source, version, commit):
+    ref = tag_ref(version)
+    require(SHA.fullmatch(commit) and commit == os.environ["GITHUB_SHA"] == git("rev-parse", "HEAD"),
+            "发布提交须为本次手动运行锁定的组织 main 完整 SHA")
+    require(ancestor(commit, source.fetch(MAIN)), "发布提交已不在组织 main 历史上")
+    readme = git("show", commit + ":README.md")
+    require(re.search(r"^`" + re.escape(version) + r"` 收录了 \d+ 个", readme, re.M),
+            "请先通过 PR 更新 README 版本")
+    existing = source.ref(ref)
+    if existing:
+        require(source.fetch(ref) == existing and tag_commit(existing) == commit, "同名标签已指向其他提交")
+    return existing
+
+
+def main():
+    action = sys.argv[1]
+    source = context()
+    version = os.environ.get("VERSION", "")
+    commit = os.environ.get("COMMIT", "")
+    if action == "sync":
+        target = Repository(TARGET, os.environ.get("MIRROR_TOKEN", ""))
+        if version:
+            sync_release(source, target, version, commit, os.environ.get("MIRROR_AUTHOR", ""))
+        else:
+            sync_main(source, target)
+        return
+
+    require(action in ("plan", "publish") and os.environ["GITHUB_EVENT_NAME"] == "workflow_dispatch",
+            "必须手动发版")
+    existing = preflight(source, version, commit)
+    spec = {"tag_name": version, "name": os.environ["TITLE"], "body": os.environ["NOTES"],
+            "prerelease": "-beta." in version}
+    require(spec["name"].strip() and spec["body"].strip(), "发布标题和说明不能为空")
+    row = source.release(version)
+    if action == "plan":
+        # 已发布时只验证并同步。中断的正式构建应从原运行重跑失败任务，禁止重新生成附件。
+        if row:
+            require(existing and not row["draft"] and metadata(row) == spec,
+                    "存在草稿或版本冲突，请在原运行中重跑失败任务")
+            verify_files(version, commit, read_assets(source, row))
+        else:
+            require(not existing, "标签已存在，请在原运行中重跑失败任务")
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+            print("build=" + ("false" if row else "true"), file=output)
+        return
+
+    folder = Path(sys.argv[2])
+    files = {p.name: p.read_bytes() for p in folder.iterdir()}
+    verify_files(version, commit, files)
+    if not existing:
+        require(not row, "同名 Release 存在但标签缺失")
+        ensure_tag(source, tag_ref(version), commit)
+    publish(source, spec, files, commit, existing or commit, not spec["prerelease"], "github-actions[bot]")
+
+
+if __name__ == "__main__":
+    main()

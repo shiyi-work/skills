@@ -1,6 +1,7 @@
 """用临时用户目录验证技能状态和本地 Codex 协议，不调用真实用户的 CLI。"""
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -59,6 +60,68 @@ class CodexStateTests(unittest.TestCase):
             "demo": False, "demo-plus": False, "demo-extra": True, "demo-other": True,
         })
         self.assertEqual(self.config.read_text(encoding="utf-8"), data)
+
+    def test_last_matching_rule_wins_across_names_and_paths(self):
+        rules = {
+            "n": 'name = "demo"\nenabled = false',
+            "y": 'name = "demo"\nenabled = true',
+            "N": 'path = "skills/demo/SKILL.md"\nenabled = false',
+            "Y": f'path = "{self.demo}"\nenabled = true',
+        }
+        for order in ("nY", "Yn", "yN", "Ny", "ny", "yn", "NY", "YN", "nYNy"):
+            with self.subTest(order=order):
+                data = "".join(f"[[skills.config]]\n{rules[k]}\n" for k in order)
+                self.config.write_text(data)
+                self.assertIs(self.state.status()["demo"], order[-1] in "yY")
+                self.assertEqual(self.config.read_text(), data)
+
+    def test_home_expansion_uses_user_home_and_relative_paths_use_codex_home(self):
+        with patch.dict(os.environ, {"HOME": str(self.home.parent)}):
+            for path, expected in (
+                (f"~/{self.home.name}/skills/demo/SKILL.md", False),
+                ("~/skills/demo/SKILL.md", True),
+                ("skills/demo/../demo/SKILL.md", False),
+            ):
+                with self.subTest(path=path):
+                    self.config.write_text(f'[[skills.config]]\npath = "{path}"\nenabled = false\n')
+                    self.assertIs(self.state.status()["demo"], expected)
+
+    def test_name_rule_compares_the_declared_name_not_the_folder(self):
+        self.demo.write_text("---\nname: renamed\ndescription: 示例\n---\n正文")
+        self.config.write_text('[[skills.config]]\nname = "demo"\nenabled = false\n')
+        self.assertTrue(self.state.status()["demo"])
+        self.config.write_text('[[skills.config]]\nname = "renamed"\nenabled = false\n')
+        self.assertFalse(self.state.status()["demo"])
+
+    def test_explicit_enable_does_not_trigger_a_stale_name_block(self):
+        self.config.write_text(
+            '[[skills.config]]\nname = "demo"\nenabled = false\n'
+            '[[skills.config]]\npath = "skills/demo/SKILL.md"\nenabled = true\n'
+        )
+        proc = self.cli({"id": 1, "result": {"codexHome": str(self.home)}}, self.scan(2, True))
+        self.assertTrue(self.state.set_enabled("demo", True))
+        self.assertEqual(proc.stdin.write.call_count, 3)
+
+    def test_later_name_enable_allows_removing_a_path_disablement(self):
+        self.config.write_text(
+            '[[skills.config]]\nname = "demo"\nenabled = false\n'
+            '[[skills.config]]\nname = "demo"\nenabled = true\n'
+            '[[skills.config]]\npath = "skills/demo/SKILL.md"\nenabled = false\n'
+        )
+        proc = self.cli(
+            {"id": 1, "result": {"codexHome": str(self.home)}},
+            self.scan(2, False),
+            {"id": 3, "result": {"effectiveEnabled": True}},
+            self.scan(4, True),
+        )
+        self.assertTrue(self.state.set_enabled("demo", True))
+        self.assertEqual(proc.stdin.write.call_count, 5)
+
+    def test_invalid_live_state_is_not_treated_as_enabled(self):
+        proc = self.cli({"id": 1, "result": {"codexHome": str(self.home)}}, self.scan(2, "false"))
+        with self.assertRaises(codex_state.StateError):
+            self.state.set_enabled("demo", True)
+        self.assertEqual(proc.stdin.write.call_count, 3)
 
     def test_invalid_entries_and_links_never_start_a_writer(self):
         (self.home / "skills/linked").symlink_to(self.demo.parent)

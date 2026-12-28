@@ -44,7 +44,8 @@ class SkillStoreTests(unittest.TestCase):
             encoding='utf-8',
         )
         row = self.store.list_skills()[0]
-        self.assertEqual((row['title'], row['source'], row['description']), ('正式名称', 'modified', '简介'))
+        self.assertEqual((row['title'], row['source'], row['summary']), ('正式名称', 'modified', '简介'))
+        self.assertEqual(row['description'], '完整说明')
         detail = self.store.detail('alpha')
         self.assertEqual(row['revision'], detail['revision'])
         self.assertEqual(detail['description'], '完整说明')
@@ -72,6 +73,78 @@ class SkillStoreTests(unittest.TestCase):
         self.store.restore('alpha', backup, revert['revision'], revert['sourceRevision'])
         self.assertEqual(self.store.detail('alpha')['revision'], changes['revision'])
         self.assertEqual(script.stat().st_mode & 0o777, 0o700)
+
+    def test_permission_only_change_is_visible_and_restorable(self):
+        script = self.entry.parent / 'run.sh'
+        script.write_text('echo test')
+        script.chmod(0o644)
+        saved = self.store.backup(['alpha'])['id']
+        script.chmod(0o755)
+        diff = self.store.compare('alpha', saved)
+        self.assertNotEqual(diff['revision'], diff['sourceRevision'])
+        self.assertEqual([(x['path'], x['status']) for x in diff['files']], [('run.sh', 'changed')])
+        self.assertIn('0755 → 0644', diff['files'][0]['diff'])
+        result = self.store.restore('alpha', saved, diff['revision'], diff['sourceRevision'])
+        self.assertEqual(script.stat().st_mode & 0o777, 0o644)
+        undo = self.store.compare('alpha', result['backup'])
+        self.store.restore('alpha', result['backup'], undo['revision'], undo['sourceRevision'])
+        self.assertEqual(script.stat().st_mode & 0o777, 0o755)
+
+    def test_empty_directories_and_directory_permissions_round_trip(self):
+        folder = self.entry.parent
+        folder.chmod(0o750)
+        empty = folder / 'cache' / 'empty'
+        empty.mkdir(parents=True)
+        empty.chmod(0o710)
+        diff = self.store.compare('alpha')
+        items = {f['path']: f for f in diff['files']}
+        self.assertEqual(items['cache/empty/']['status'], 'removed')
+        self.assertIn('0710', items['cache/empty/']['diff'])
+        res = self.store.restore('alpha', 'release', diff['revision'], diff['sourceRevision'])
+        self.assertFalse(empty.exists())
+        undo = self.store.compare('alpha', res['backup'])
+        self.assertEqual(undo['sourceRevision'], diff['revision'])
+        self.store.restore('alpha', res['backup'], undo['revision'], undo['sourceRevision'])
+        self.assertEqual(empty.stat().st_mode & 0o777, 0o710)
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o750)
+
+    def test_metadata_changes_in_backup_invalidate_it(self):
+        self.entry.chmod(0o644)
+        for change in ('permissions', 'empty', 'manifest'):
+            with self.subTest(change=change):
+                backup = self.store.backup(['alpha'])['id']
+                base = self.home / 'backups' / backup
+                source = base / 'original' / 'alpha'
+                diff = self.store.compare('alpha', backup)
+                if change == 'permissions':
+                    (source / 'SKILL.md').chmod(0o755)
+                elif change == 'empty':
+                    (source / 'extra').mkdir()
+                else:
+                    (base / 'TREE-SHA256SUMS').unlink()
+                self.assertEqual(self.store.backups(), [])
+                with self.assertRaises(SkillError):
+                    self.store.restore('alpha', backup, diff['revision'], diff['sourceRevision'])
+                self.assertEqual(self.entry.stat().st_mode & 0o777, 0o644)
+
+    def test_permission_change_after_preview_stops_restore(self):
+        self.entry.chmod(0o600)
+        self.entry.write_text(self.entry.read_text() + '修改')
+        diff = self.store.compare('alpha')
+        self.entry.chmod(0o640)
+        with self.assertRaisesRegex(SkillError, '重新对比'):
+            self.store.restore('alpha', 'release', diff['revision'], diff['sourceRevision'])
+        self.assertTrue(self.entry.read_text().endswith('修改'))
+        self.assertEqual(self.store.backups(), [])
+
+    def test_legacy_console_backup_still_works(self):
+        label = 'skills-console-manual-20261229-013400-1234567890'
+        folder = self.home / 'backups' / label
+        path = self.make_skill(folder / 'original', 'alpha')
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        (folder / 'SHA256SUMS').write_text(f'{digest}  alpha/SKILL.md\n')
+        self.assertEqual(self.store.backups()[0]['kind'], 'manual')
+        self.assertEqual(self.store.compare('alpha', label)['files'], [])
 
     def test_only_complete_verified_skill_backups_are_eligible(self):
         for label in ('other-project', 'skills-before-v0.3.1-ABC'):

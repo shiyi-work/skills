@@ -1,5 +1,6 @@
 """在临时目录验证技能创建、正文编辑与失败保护。"""
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,9 +9,11 @@ from unittest.mock import patch
 import yaml
 
 try:
+    from console import skill_store
     from console.skill_editor import create_skill, edit_skill
     from console.skill_store import SkillError, SkillStore
 except ModuleNotFoundError:
+    import skill_store
     from skill_editor import create_skill, edit_skill
     from skill_store import SkillError, SkillStore
 
@@ -132,6 +135,104 @@ class SkillEditorTests(unittest.TestCase):
             edit_skill(self.store, "sample-1", before["revision"], "new")
         self.assertEqual(self.store.detail("sample-1"), before)
         self.assertEqual(list(self.root.iterdir()), [self.folder])
+
+    def test_external_save_during_final_scan_is_not_overwritten(self):
+        self.create()
+        rev = self.store.detail("sample-1")["revision"]
+        original = self.entry.read_bytes()
+        external = original + b"another edit\n"
+        read = skill_store._read
+        scans = 0
+
+        def concurrent_save(fd, name, limit):
+            nonlocal scans
+            result = read(fd, name, limit)
+            # 第二轮读取入口后仍有 agents/openai.yaml 要扫描。
+            if name == "SKILL.md" and os.path.samestat(os.fstat(fd), self.folder.stat()):
+                scans += 1
+                if scans == 2:
+                    replacement = self.folder / "external.tmp"
+                    replacement.write_bytes(external)
+                    replacement.replace(self.entry)
+            return result
+
+        with patch.object(skill_store, "_read", concurrent_save), self.assertRaisesRegex(SkillError, "已被修改"):
+            edit_skill(self.store, "sample-1", rev, "console edit")
+        self.assertEqual(self.entry.read_bytes(), external)
+        self.assertEqual(list(self.root.iterdir()), [self.folder])
+        saved = self.store.backups()[0]["id"]
+        self.assertEqual(self.store.compare("sample-1", saved)["sourceRevision"], rev)
+
+    def test_install_failure_restores_entry_without_overwriting_intervening_save(self):
+        self.create()
+        rev = self.store.detail("sample-1")["revision"]
+        original = self.entry.read_bytes()
+        link = os.link
+
+        def interrupt(src, dst, **kwargs):
+            if dst == "SKILL.md" and Path(src).name == "SKILL.md":
+                raise OSError("write failed")
+            return link(src, dst, **kwargs)
+
+        with patch("os.link", interrupt), self.assertRaises(SkillError):
+            edit_skill(self.store, "sample-1", rev, "console edit")
+        self.assertEqual(self.entry.read_bytes(), original)
+        self.assertEqual(list(self.root.iterdir()), [self.folder])
+
+        def occupy(src, dst, **kwargs):
+            if dst == "SKILL.md" and Path(src).name == "SKILL.md":
+                self.entry.write_bytes(b"external edit")
+            return link(src, dst, **kwargs)
+
+        with patch("os.link", occupy), self.assertRaisesRegex(SkillError, "previous"):
+            edit_skill(self.store, "sample-1", rev, "console edit")
+        self.assertEqual(self.entry.read_bytes(), b"external edit")
+        self.assertEqual([p.read_bytes() for p in self.root.glob(".editing-*/previous")], [original])
+
+    def test_missing_hardlink_support_does_not_move_entry(self):
+        self.create()
+        before = self.store.detail("sample-1")
+        with patch("os.link", side_effect=OSError("unsupported")), self.assertRaises(SkillError):
+            edit_skill(self.store, "sample-1", before["revision"], "new")
+        self.assertEqual(self.store.detail("sample-1"), before)
+        self.assertEqual(list(self.root.iterdir()), [self.folder])
+
+    def test_late_write_to_open_descriptor_keeps_both_versions(self):
+        self.create()
+        rev = self.store.detail("sample-1")["revision"]
+        link = os.link
+
+        def late_write(src, dst, **kwargs):
+            link(src, dst, **kwargs)
+            if dst == "SKILL.md":
+                external.write(b"another edit\n")
+                external.flush()
+
+        with self.entry.open("ab") as external, patch("os.link", late_write):
+            with self.assertRaisesRegex(SkillError, "previous"):
+                edit_skill(self.store, "sample-1", rev, "console edit")
+        self.assertTrue(self.entry.read_bytes().endswith(b"console edit\n"))
+        recovered, = self.root.glob(".editing-*/previous")
+        self.assertTrue(recovered.read_bytes().endswith(b"another edit\n"))
+
+    def test_edit_checks_final_size_including_header_line_endings_and_other_files(self):
+        self.create()
+        self.entry.write_bytes(b"---\r\nname: sample-1\r\ndescription: test\r\n---\r\n\r\nold\r\n")
+        original = self.entry.read_bytes()
+        rev = self.store.detail("sample-1")["revision"]
+        body = "正文\n" * 250
+        target = original.replace(b"old", body.strip().replace("\n", "\r\n").encode())
+        extra = (self.folder / "agents/openai.yaml").stat().st_size
+        for name, limit in (("FILE_LIMIT", len(target)), ("SKILL_LIMIT", len(target) + extra)):
+            with self.subTest(name=name), patch.object(skill_store, name, limit - 1):
+                with self.assertRaisesRegex(SkillError, "保存后"):
+                    edit_skill(self.store, "sample-1", rev, body)
+                self.assertEqual(self.entry.read_bytes(), original)
+                self.assertEqual(self.store.backups(), [])
+        with patch.object(skill_store, "SKILL_LIMIT", len(target) + extra):
+            edit_skill(self.store, "sample-1", rev, body)
+            self.assertEqual(self.entry.read_bytes(), target)
+            self.assertTrue(self.store.detail("sample-1")["revision"])
 
 
 if __name__ == "__main__":

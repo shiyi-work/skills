@@ -16,6 +16,10 @@ from pathlib import Path
 import yaml
 
 
+FILE_LIMIT = 16 * 1024 * 1024
+SKILL_LIMIT = 64 * 1024 * 1024
+
+
 class SkillError(Exception):
     """可直接显示的错误，不包含本机路径或文件内容。"""
 
@@ -55,7 +59,9 @@ def _read(parent, name, limit):
         if info.st_size > limit:
             raise SkillError("技能文件过大，请在本机手动检查。")
         data = f.read(info.st_size + 1)
-        if len(data) != info.st_size or os.fstat(f.fileno()).st_mtime_ns != info.st_mtime_ns:
+        final = os.fstat(f.fileno())
+        if (len(data) != info.st_size or final.st_mtime_ns != info.st_mtime_ns
+                or final.st_mode != info.st_mode):
             raise SkillError("读取时文件发生变化，请刷新后重试。")
         return data, info
 
@@ -63,35 +69,51 @@ def _read(parent, name, limit):
 @dataclass
 class _Tree:
     data: dict
+    # 文件按相对路径索引，目录以 / 结尾。./ 记录技能根目录的权限。
     modes: dict
     modified: float
 
     @property
     def revision(self):
         h = hashlib.sha256()
-        for path in sorted(self.data):
-            h.update(path.encode() + b'\0' + hashlib.sha256(self.data[path]).digest())
+        for path, mode in sorted(self.modes.items()):
+            h.update(path.encode() + b'\0' + mode.to_bytes(2))
+            if path in self.data:
+                h.update(hashlib.sha256(self.data[path]).digest())
         return h.hexdigest()
+
+    def check_replacement(self, path, content):
+        total = sum(map(len, self.data.values())) - len(self.data[path]) + len(content)
+        if len(content) > FILE_LIMIT or total > SKILL_LIMIT:
+            raise SkillError("保存后单个文件将超过 16 MiB 或技能目录将超过 64 MiB。")
 
     def write(self, folder):
         folder.mkdir(mode=0o700)
+        directories = sorted(p for p in self.modes if p.endswith('/'))
+        for path in directories:
+            if path != './':
+                (folder / path).mkdir(mode=0o700)
         for path, data in self.data.items():
             dst = folder / path
-            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             with dst.open('xb') as f:
-                os.fchmod(f.fileno(), self.modes[path] & 0o777)
+                os.fchmod(f.fileno(), self.modes[path])
                 f.write(data)
+        # 子项写完后再还原目录权限，兼容只读目录和空目录。
+        for path in reversed(directories):
+            (folder / path).chmod(self.modes[path])
 
 
 def _snapshot(folder):
     files, modes = {}, {}
     folder = _directory(folder)
-    modified, remaining = folder.stat().st_mtime, 64 * 1024 * 1024
+    modified, remaining = folder.stat().st_mtime, SKILL_LIMIT
 
     def fail(error):
         raise error
 
     for base, dirs, names, fd in os.fwalk(folder, follow_symlinks=False, onerror=fail):
+        relative = Path(base).relative_to(folder)
+        modes[relative.as_posix() + '/'] = os.fstat(fd).st_mode & 0o777
         directory_names = set(dirs)
         for name in dirs + names:
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -100,9 +122,9 @@ def _snapshot(folder):
             ):
                 raise SkillError("技能包含链接、特殊文件或无效文件名，已停止操作。")
         for name in names:
-            key = (Path(base) / name).relative_to(folder).as_posix()
-            data, info = _read(fd, name, min(remaining, 16 * 1024 * 1024))
-            files[key], modes[key] = data, info.st_mode
+            key = (relative / name).as_posix()
+            data, info = _read(fd, name, min(remaining, FILE_LIMIT))
+            files[key], modes[key] = data, info.st_mode & 0o777
             remaining -= len(data)
             modified = max(info.st_mtime, modified)
     if 'SKILL.md' not in files:
@@ -146,13 +168,14 @@ def _metadata(skill, tree):
         'id': skill,
         'title': string(ui.get('display_name')) or (heading[1].strip() if heading else skill),
         'description': string(meta.get('description')),
+        'summary': string(ui.get('short_description')),
         'prompt': string(ui.get('default_prompt')),
         'body': body,
         'files': sorted(tree.data),
         'updated': int(tree.modified),
         'revision': tree.revision,
         'issues': issues,
-    }, string(ui.get('short_description'))
+    }
 
 
 def _diff(path, left, right):
@@ -172,6 +195,11 @@ def _manifest(trees):
     return {f'{name}/{path}': _sha(data) for name, tree in trees.items() for path, data in tree.data.items()}
 
 
+def _tree_checks(trees):
+    # 保留既有逐文件 SHA256SUMS，另外校验目录结构和权限。
+    return ''.join(f'{tree.revision}  {name}\n' for name, tree in sorted(trees.items())).encode()
+
+
 class SkillStore:
     def __init__(self, home: Path, release: Path):
         self.home = Path(home).absolute()
@@ -187,7 +215,7 @@ class SkillStore:
 
     def _info(self, skill):
         tree = _snapshot(self._local / _name(skill))
-        info, brief = _metadata(skill, tree)
+        info = _metadata(skill, tree)
         info['source'] = 'custom'
         if self.release.exists():
             ref = _directory(self.release) / skill
@@ -196,7 +224,7 @@ class SkillStore:
                     info['source'] = 'release' if tree.revision == _snapshot(ref).revision else 'modified'
                 except (OSError, SkillError):
                     info['issues'].append("无法核对发行版")
-        return info, brief
+        return info
 
     @_safe_io
     def list_skills(self):
@@ -209,19 +237,18 @@ class SkillStore:
             except SkillError:
                 continue
             try:
-                info, brief = self._info(folder.name)
+                info = self._info(folder.name)
                 del info['body']
-                info['description'] = brief or info['description']
                 info['files'] = len(info['files'])
             except (SkillError, OSError):
                 info = dict(id=folder.name, title=folder.name, files=0, source='custom', revision='',
-                            updated=0, description='', prompt='', issues=['无法安全读取技能目录'])
+                            updated=0, description='', summary='', prompt='', issues=['无法安全读取技能目录'])
             rows.append(info)
         return rows
 
     @_safe_io
     def detail(self, id):
-        return self._info(id)[0]
+        return self._info(id)
 
     def _open_backup(self, backup_id):
         match = re.fullmatch(r'skills-(?:before-|console-(manual|auto)-).+', _name(backup_id))
@@ -232,6 +259,9 @@ class SkillStore:
         fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             raw, info = _read(fd, 'SHA256SUMS', 4 * 1024 * 1024)
+            expected = None
+            if backup_id.startswith(f'skills-console-{match[1]}-v2-'):
+                expected, _ = _read(fd, 'TREE-SHA256SUMS', 4 * 1024 * 1024)
         finally:
             os.close(fd)
         # 清单仅用于比对，绝不把其中的路径当作读取或写入目标。
@@ -242,7 +272,7 @@ class SkillStore:
                 raise SkillError("备份校验清单无效。")
             hashes[label] = checksum
         trees = {_name(p.name): _snapshot(p) for p in sorted(originals.iterdir())}
-        if not trees or hashes != _manifest(trees):
+        if not trees or hashes != _manifest(trees) or (expected is not None and expected != _tree_checks(trees)):
             raise SkillError("备份校验失败，已停止恢复。")
         return dict(id=backup_id, created=int(info.st_mtime), kind=match[1] or 'existing', skills=list(trees)), trees
 
@@ -262,7 +292,7 @@ class SkillStore:
         root = self._backups
         root.mkdir(mode=0o700, exist_ok=True)
         _directory(root)
-        backup_id = f"skills-console-{kind}-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(5)}"
+        backup_id = f"skills-console-{kind}-v2-{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(5)}"
         target = root / backup_id
         with tempfile.TemporaryDirectory(dir=root, prefix='.saving-') as tmp:
             folder = Path(tmp)
@@ -271,6 +301,7 @@ class SkillStore:
                 tree.write(folder / 'original' / name)
             checks = sorted(_manifest(trees).items())
             (folder / 'SHA256SUMS').write_text(''.join(f'{digest}  {path}\n' for path, digest in checks))
+            (folder / 'TREE-SHA256SUMS').write_bytes(_tree_checks(trees))
             folder.rename(target)
         return self._open_backup(backup_id)[0]
 
@@ -295,12 +326,20 @@ class SkillStore:
         here = _snapshot(self._local / _name(id))
         there = self._source(id, source)
         changes = []
-        for path in sorted(here.data.keys() | there.data.keys()):
-            if here.data.get(path) == there.data.get(path):
+        for path in sorted(here.modes.keys() | there.modes.keys()):
+            before, after = here.modes.get(path), there.modes.get(path)
+            notes = []
+            if before != after:
+                kind = '目录权限' if path.endswith('/') else '文件权限'
+                left = '无' if before is None else f'{before:04o}'
+                right = '无' if after is None else f'{after:04o}'
+                notes.append(f'{kind} {left} → {right}')
+            if here.data.get(path) != there.data.get(path):
+                notes.append(_diff(path, here.data.get(path, b''), there.data.get(path, b'')))
+            if not notes:
                 continue
-            status = 'added' if path not in here.data else 'removed' if path not in there.data else 'changed'
-            changes.append(dict(path=path, status=status,
-                                diff=_diff(path, here.data.get(path, b''), there.data.get(path, b''))))
+            status = 'added' if before is None else 'removed' if after is None else 'changed'
+            changes.append(dict(path=path, status=status, diff='\n'.join(notes)))
         return dict(id=id, revision=here.revision, sourceRevision=there.revision, files=changes)
 
     @_safe_io
@@ -326,7 +365,7 @@ class SkillStore:
             local.rename(old)
             try:
                 previous = _snapshot(old)
-                if previous.revision != revision or previous.modes != current.modes:
+                if previous.revision != revision:
                     raise SkillError("目录在恢复期间发生变化，请重新对比。")
                 if os.path.lexists(local):
                     raise SkillError("安装位置出现新目录，已保留现场和自动备份。")

@@ -38,6 +38,32 @@ class DistributionTests(unittest.TestCase):
                 self.assertFalse((root / "demo/extra").exists())
         self.assertFalse(root.exists())
 
+    def test_zip_permissions_come_from_manifest(self):
+        data = json.loads(self.manifest.read_text())
+        name = "skills/demo/SKILL.md"
+        self.skill.chmod(0o600)
+        with distribution.baseline(self.repo) as (root, _):
+            self.assertEqual((root / "demo/SKILL.md").stat().st_mode & 0o777, 0o644)
+        for modes in ({name: 0o755}, {name: 0o644}, {name: 0o777}, {}, {name: "755"}, None):
+            data["modes"] = modes
+            self.manifest.write_text(json.dumps(data))
+            with self.subTest(modes=modes), distribution.baseline(self.repo) as (root, version):
+                if modes in ({name: 0o755}, {name: 0o644}):
+                    self.assertEqual((root / "demo/SKILL.md").stat().st_mode & 0o777, modes[name])
+                else:
+                    self.assertEqual(version, "")
+                    self.assertFalse(root.exists())
+
+    def test_explicit_beta_bundle_does_not_change_git_baseline_policy(self):
+        data = json.loads(self.manifest.read_text())
+        for tag in ("v0.6.0-beta.1", "v0.6.0-beta.0", "v0.6.0-beta.01", "v0.6.0-rc.1"):
+            data["version"] = tag
+            self.manifest.write_text(json.dumps(data))
+            with self.subTest(tag=tag), distribution.baseline(self.repo) as (_, version):
+                self.assertEqual(version, tag if tag == "v0.6.0-beta.1" else "")
+            self.assertIsNone(distribution.STABLE.fullmatch(tag))
+        self.assertIsNotNone(distribution.STABLE.fullmatch("v0.5.1"))
+
     def test_broken_manifest_never_falls_back_to_git_or_local_files(self):
         self.skill.write_bytes(b"changed before loading")
         with patch.object(distribution, "_git", side_effect=AssertionError):
