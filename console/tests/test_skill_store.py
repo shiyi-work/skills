@@ -145,7 +145,10 @@ class SkillStoreTests(unittest.TestCase):
                 self.assertEqual((path / 'docs/guide.md').read_text(), '只读附件')
             self.assertEqual(self.store.compare('alpha', source)['files'], [])
             self.assertEqual(self.store.compare('alpha', result['backup'])['sourceRevision'], diff['revision'])
-            self.assertEqual(list(self.home.rglob('.skill-restore-*')), [])
+            retained = self.home / result['retained']
+            self.assertEqual(retained.stat().st_mode & 0o777, old_mode)
+            self.assertEqual((retained / 'SKILL.md').read_bytes(), old_content)
+            self.assertEqual((retained / 'docs').stat().st_mode & 0o777, 0o555)
             return result['backup']
 
         undo = restore(saved, 0o755, 0o555, original + b' writable', original)
@@ -294,6 +297,42 @@ class SkillStoreTests(unittest.TestCase):
             self.assertTrue(os.path.samestat(self.entry.stat(), os.fstat(external.fileno())))
         self.assertTrue(self.entry.read_text().endswith('修改late write'))
         self.assertEqual(self.store.backups()[0]['kind'], 'auto')
+
+    def test_write_after_final_read_and_after_return_stays_in_original(self):
+        self.entry.write_text(self.entry.read_text() + '本地修改')
+        before = self.entry.read_bytes()
+        diff = self.store.compare('alpha')
+        snapshot = skill_store._snapshot
+
+        def read_then_write(folder):
+            tree = snapshot(folder)
+            if folder.name.startswith('.skill-restore-') and (folder / 'SKILL.md').read_bytes() == before:
+                external.write(b' late')
+                external.flush()
+            return tree
+
+        with self.entry.open('ab') as external, patch.object(skill_store, '_snapshot', read_then_write):
+            result = self.store.restore('alpha', 'release', diff['revision'], diff['sourceRevision'])
+            retained = self.home / result['retained'] / 'SKILL.md'
+            self.assertTrue(os.path.samestat(retained.stat(), os.fstat(external.fileno())))
+            external.write(b' after return')
+        self.assertEqual(retained.read_bytes(), before + b' late after return')
+        self.assertEqual(self.store.backups()[0]['retained'], result['retained'])
+        self.assertEqual(self.store.compare('alpha', result['backup'])['sourceRevision'], diff['revision'])
+        self.assertEqual(self.entry.read_bytes(), (self.release / 'alpha/SKILL.md').read_bytes())
+        self.assertEqual([row['id'] for row in self.store.list_skills()], ['alpha'])
+
+    def test_success_never_needs_to_chmod_or_remove_the_old_directory(self):
+        self.entry.write_text(self.entry.read_text() + '旧版')
+        diff = self.store.compare('alpha')
+        with patch.object(skill_store, '_remove_staging', side_effect=PermissionError) as remove:
+            result = self.store.restore('alpha', 'release', diff['revision'], diff['sourceRevision'])
+        remove.assert_not_called()
+        self.assertEqual(self.store.detail('alpha')['revision'], diff['sourceRevision'])
+        self.assertEqual(self.store.backups()[0]['id'], result['backup'])
+        (self.home / result['retained']).rename(self.home / 'manually-archived')
+        self.assertNotIn('retained', self.store.backups()[0])
+        self.assertEqual(self.store.compare('alpha', result['backup'])['sourceRevision'], diff['revision'])
 
     def test_unfinished_rollback_keeps_old_and_interrupted_directories(self):
         self.entry.write_text(self.entry.read_text() + '修改')

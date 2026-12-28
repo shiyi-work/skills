@@ -264,9 +264,16 @@ function editor(d=null){
     change(d?'edit':'create',values,d?'已保存正文并备份原版':'技能已创建，新会话可用',{reset:!d});
   };
 }
+function retainedNote(path){
+  if(!path)return '';
+  // 仅插入可换行位置，复制路径时不夹带空格或换行。
+  const wrapped=path.match(/.{1,16}/gu).map(esc).join('<wbr>');
+  return `<div class="hint"><strong>已保留原件</strong><br><code>$CODEX_HOME/<wbr>${wrapped}</code>
+    <p>请先关闭外部编辑器，再核对原件中是否有稍后写入的改动。保存所需内容后，可手动清理此处的原件。</p></div>`;
+}
 function backupPage(){
   if(state.backupWarning)return empty('archive','备份列表暂不可用','请检查备份目录后重新加载。',textBtn('refresh','重新加载'));
-  const rows=state.backups.filter(b=>[b.id,backupTypes[b.kind],when(b.created),...b.skills.flatMap(id=>[id,find(id)?.title||''])]
+  const rows=state.backups.filter(b=>[b.id,b.retained,backupTypes[b.kind],when(b.created),...b.skills.flatMap(id=>[id,find(id)?.title||''])]
     .join(' ').toLowerCase().includes(state.query.toLowerCase().trim()));
   return `<div class="page-intro"><h1>备份与恢复</h1>
     <p>共 ${state.backups.length} 份校验通过的备份。选择备份中的技能，先对比差异，再恢复。</p></div>`+
@@ -274,7 +281,7 @@ function backupPage(){
       <summary><span class="badge ${b.kind==='auto'?'violet':'green'}">${icon(b.kind==='auto'?'history':'archive',21)}</span>
         <span class="backup-name"><strong>${backupTypes[b.kind]} <span>${when(b.created)}</span></strong><small>${esc(b.id)}</small></span>
         <span class="qty">${b.skills.length} 个技能</span>${icon('chevron-down')}</summary>
-      <div class="backup-skills">${b.skills.map(id=>{
+      <div class="backup-skills">${b.retained?`<div class="backup-row">${retainedNote(b.retained)}</div>`:''}${b.skills.map(id=>{
         const s=find(id);
         return `<div class="backup-row">${s?badge(s)+title(s):esc(id)}
           ${s?textBtn('compare','对比与恢复','git-compare-arrows','secondary',idAttr(id)+' '+attr('source',b.id)):'<small>未安装</small>'}</div>`;
@@ -380,6 +387,19 @@ async function change(action,values,message,{reset=false}={}){
     state.busy=false;
     if(reset)go('library');
     await reload(state.syncRequested);
+    if(result.retained){
+      const backup=state.backups.find(b=>b.id===result.backup);
+      // 若备份列表暂时不可用，仍把本次操作返回的原件位置交给用户。
+      if(!backup){
+        show(message,retainedNote(result.retained),textBtn('close','知道了','','primary'));
+        return;
+      }
+      if(!backup.retained){
+        backup.retained=result.retained;
+        if(state.page==='backups')render();
+      }
+      message+='。原件位置见「备份与恢复」。';
+    }
     if(reset) {
       state.query=values.id;search.value=values.id;render();
     }

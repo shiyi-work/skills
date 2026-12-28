@@ -86,6 +86,25 @@ test('首次加载备份失败不会阻断技能展示', async t=>{
   assert.match(html(),/无法读取备份列表/);
 });
 
+test('自动备份显示可换行的原件位置和核对说明，旧备份保持原样', async t=>{
+  const retained='skills/.editing-skills-console-auto-v2-20261231-202020-1234567890/previous';
+  const {html,click,search}=await mount(t,{backups:()=>[
+    {id:'recent',kind:'auto',skills:[skill.id],retained},
+    {id:'legacy',kind:'auto',skills:[skill.id]},
+  ]});
+  await click('page',{page:'backups'});
+  assert.ok(html().replaceAll('<wbr>','').includes('$CODEX_HOME/'+retained));
+  assert.match(html(),/<wbr>/);
+  assert.match(html(),/先关闭外部编辑器.*核对.*手动清理/);
+  assert.doesNotMatch(html(),/data-act="(?:delete|remove|clean)/);
+  search('legacy');
+  assert.match(html(),/legacy/);
+  assert.doesNotMatch(html(),/已保留原件|undefined/);
+  search('previous');
+  assert.match(html(),/recent/);
+  assert.doesNotMatch(html(),/legacy/);
+});
+
 test('开关用 CLI 的回读值，回读不一致时保持原状态', async t=>{
   const {api,click,html,node}=await mount(t,{toggle:()=>({enabled:false})});
   await click('toggle',{id:skill.id});
@@ -99,13 +118,16 @@ test('开关用 CLI 的回读值，回读不一致时保持原状态', async t=>
 });
 
 test('恢复确认包含目录及权限，保留两侧版本并继续读取实际状态', async t=>{
+  const retained='skills/.skill-restore-skills-console-auto-v2-20261231-204040-1234567890';
+  let restored=false;
   const {click,node,calls,html}=await mount(t,{
     library:({refresh})=>({skills:[{...skill,enabled:!refresh,source:'modified'}],version:'v1.0.0'}),
     compare:()=>({id:skill.id,revision:'local',sourceRevision:'target',files:[
       {path:'empty/',status:'added',diff:'新增目录'},
       {path:'tool.sh',status:'changed',diff:'权限变化'},
     ]}),
-    restore:()=>({id:skill.id,backup:'snapshot'}),
+    backups:()=>restored?[{id:'snapshot',kind:'auto',skills:[skill.id]}]:[],
+    restore:()=>{restored=true;return {id:skill.id,backup:'snapshot',retained};},
   });
   await click('refresh');
   await click('compare',{id:skill.id});
@@ -119,6 +141,9 @@ test('恢复确认包含目录及权限，保留两侧版本并继续读取实�
     {id:skill.id,source:'release',revision:'local',sourceRevision:'target'});
   assert.equal(calls.filter(([action])=>action==='library').length,3);
   assert.match(html(),/aria-checked="false"/);
+  assert.match(node('#toast').innerHTML,/原件位置见「备份与恢复」/);
+  await click('page',{page:'backups'});
+  assert.ok(html().replaceAll('<wbr>','').includes('$CODEX_HOME/'+retained));
 });
 
 test('保存时冻结已提交的正文，失败后恢复可编辑状态，重试沿用版本号', async t=>{
@@ -139,7 +164,9 @@ test('保存时冻结已提交的正文，失败后恢复可编辑状态，重�
   assert.equal(field.readOnly,false);
   assert.ok(dialog.open);
   assert.equal(node('.feedback').textContent,'保存失败');
-  api.edit=()=>({id:skill.id,backup:'snapshot'});
+  const retained='skills/.editing-skills-console-auto-v2-test/previous';
+  api.edit=()=>({id:skill.id,backup:'snapshot',retained});
+  api.backups=()=>[{id:'snapshot',kind:'auto',skills:[skill.id],retained}];
   field.value='再次修改';
   save();
   await flush();
@@ -148,6 +175,25 @@ test('保存时冻结已提交的正文，失败后恢复可编辑状态，重�
     {id:skill.id,body:'再次修改',revision:'local'});
   assert.equal(calls.filter(([action])=>action==='library').at(-1)[1].refresh,true);
   assert.match(html(),/aria-checked="false"/);
+  assert.match(node('#toast').innerHTML,/原件位置见「备份与恢复」/);
+  await click('page',{page:'backups'});
+  assert.ok(html().replaceAll('<wbr>','').includes('$CODEX_HOME/'+retained));
+});
+
+test('恢复成功但备份列表读取失败，仍显示原件的位置', async t=>{
+  const {click,node,api}=await mount(t,{
+    library:()=>({skills:[{...skill,source:'modified'}],version:'v1.2.3'}),
+    compare:()=>({id:skill.id,revision:'local',sourceRevision:'target',
+      files:[{path:'SKILL.md',status:'changed',diff:'变更'}]}),
+    restore:()=>({id:skill.id,backup:'snapshot',retained:'skills/.skill-restore-example'}),
+  });
+  await click('compare',{id:skill.id});
+  await click('confirmRestore');
+  api.backups=()=>({error:'备份暂不可读'});
+  await click('restore');
+  assert.equal(node('#dialog').open,true);
+  assert.match(node('#dialog').innerHTML,/技能已恢复/);
+  assert.ok(node('#dialog').innerHTML.replaceAll('<wbr>','').includes('$CODEX_HOME/skills/.skill-restore-example'));
 });
 
 test('预发布 ZIP 在筛选、对比和恢复时都显示预发布版，正式版标签不受影响', async t=>{

@@ -111,9 +111,9 @@ def _verify_exchange(folder, fd, previous, original, staged, raw, content):
         (previous.parent / "proposed").write_bytes(content)
         raise SkillError(f"保存时目录、入口或权限已变化，已保留 skills/{previous.parent.name}/"
                          " 中的 previous 和 proposed，请人工核对。") from None
-    previous.unlink()
     if replaced:
-        raise SkillError(_CONFLICT)
+        # 短暂作为入口的文件也可能被其他进程打开，回滚后仍保留该文件。
+        raise SkillError(f"{_CONFLICT} 已保留 skills/{previous.parent.name}/previous。")
 
 
 @_safe_io
@@ -144,12 +144,13 @@ def edit_skill(store, skill_id: str, revision: str, body: str) -> dict:
     tree.check_replacement("SKILL.md", content)
     backup = store._save({skill_id: tree}, "auto")
 
-    work = Path(tempfile.mkdtemp(dir=folder.parent, prefix=".editing-"))
+    work = folder.parent / f".editing-{backup['id']}"
+    work.mkdir(mode=0o700)
     previous = work / "previous"
     staged = None
     exchanged = False
     try:
-        # 交换前是待保存的文件，交换后原入口将留在同一路径，核验成功才清理。
+        # 交换前是待保存的文件，交换后原入口留在同一路径，独立于校验过的备份。
         with previous.open("xb") as output:
             staged = os.fstat(output.fileno())
             os.fchmod(output.fileno(), tree.modes["SKILL.md"])
@@ -178,4 +179,4 @@ def edit_skill(store, skill_id: str, revision: str, body: str) -> dict:
             previous.unlink()
         if not os.path.lexists(previous):
             work.rmdir()
-    return {"id": skill_id, "backup": backup["id"]}
+    return {"id": skill_id, "backup": backup["id"], "retained": f"skills/{work.name}/previous"}

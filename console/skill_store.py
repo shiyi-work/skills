@@ -330,9 +330,21 @@ class SkillStore:
         rows = []
         for folder in _directory(self._backups).iterdir():
             try:
-                rows.append(self._open_backup(folder.name)[0])
+                row = self._open_backup(folder.name)[0]
             except (SkillError, OSError):
                 continue
+            # 旧句柄仍可写入原件。仅展示位置，不将它混入校验过的恢复源。
+            if row['kind'] == 'auto':
+                old_dir = self._local / f'.skill-restore-{folder.name}'
+                old_file = self._local / f'.editing-{folder.name}' / 'previous'
+                try:
+                    if old_dir.is_dir() and not old_dir.is_symlink():
+                        row['retained'] = f'skills/{old_dir.name}'
+                    elif not old_file.parent.is_symlink() and old_file.is_file() and not old_file.is_symlink():
+                        row['retained'] = f'skills/{old_file.parent.name}/previous'
+                except OSError:
+                    pass  # 原件被移动或不可读时，自动备份仍然可用。
+            rows.append(row)
         return sorted(rows, key=lambda x: (x['created'], x['id']), reverse=True)
 
     def _save(self, trees, kind):
@@ -403,9 +415,10 @@ class SkillStore:
             raise SkillError("内容相同，无需恢复。")
         backup = self._save({id: current}, 'auto')
         # 同一父目录内交换，Linux 上只读根目录也无需改写 ..。
-        slot = Path(tempfile.mkdtemp(dir=local.parent, prefix='.skill-restore-'))
+        slot = local.parent / f".skill-restore-{backup['id']}"
+        slot.mkdir(mode=0o700)
         staged = slot.lstat()
-        discard = staged
+        exchanged = False
         try:
             target.write_into(slot)
             if (_snapshot(slot).revision != source_revision
@@ -417,7 +430,7 @@ class SkillStore:
             fd = os.open(local.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 _exchange_paths(fd, id, slot.name)
-                discard = None
+                exchanged = True
                 try:
                     if _snapshot(local).revision != source_revision:
                         raise SkillError("恢复后校验失败。")
@@ -427,14 +440,14 @@ class SkillStore:
                         raise SkillError("恢复期间旧目录仍有写入或被替换，请重新对比。")
                     if not os.path.samestat(local.lstat(), staged):
                         raise SkillError("安装目录已被替换。")
-                    discard = previous
                 except Exception:
                     _rollback_restore(fd, local, slot, staged, previous)
                     raise
             finally:
                 os.close(fd)
         finally:
-            # 一旦交换后发生冲突，保留两边的内容和自动备份。
-            if discard is not None:
-                _remove_staging(slot, discard)
-        return {'id': id, 'backup': backup['id']}
+            # 仅清理从未安装的暂存目录。成功交换后旧句柄仍可能写入原件，
+            # 不修改其权限或删除它，也不因事后清理失败而误报恢复失败。
+            if not exchanged:
+                _remove_staging(slot, staged)
+        return {'id': id, 'backup': backup['id'], 'retained': f'skills/{slot.name}'}

@@ -215,7 +215,8 @@ skill_editor.edit_skill(store, "sample-1", store.detail("sample-1")["revision"],
         with patch.object(skill_editor, "_exchange", intervene), self.assertRaisesRegex(SkillError, "已被修改"):
             edit_skill(self.store, "sample-1", rev, "console edit")
         self.assertEqual(self.entry.read_bytes(), original + b"external edit")
-        self.assertEqual(list(self.root.iterdir()), [self.folder])
+        retained, = self.root.glob(".editing-*/previous")
+        self.assertTrue(retained.read_bytes().endswith(b"console edit\n"))
 
     def test_failed_atomic_rollback_keeps_intervening_replacement(self):
         self.create()
@@ -345,6 +346,46 @@ skill_editor.edit_skill(store, "sample-1", store.detail("sample-1")["revision"],
         self.assertTrue(self.entry.read_bytes().endswith(b"console edit\n"))
         recovered, = self.root.glob(".editing-*/previous")
         self.assertTrue(recovered.read_bytes().endswith(b"another edit\n"))
+
+    def test_retained_original_accepts_writes_after_final_check_and_after_return(self):
+        self.create()
+        rev = self.store.detail("sample-1")["revision"]
+        original = self.entry.read_bytes()
+        lstat = Path.lstat
+
+        def write_after_check(path):
+            checked = lstat(path)
+            if path.name == "previous" and os.path.samestat(checked, os.fstat(external.fileno())):
+                external.write(b"after check\n")
+                external.flush()
+            return checked
+
+        with self.entry.open("ab") as external:
+            with patch.object(Path, "lstat", write_after_check):
+                result = edit_skill(self.store, "sample-1", rev, "console edit")
+            self.assertEqual(result["retained"], f"skills/.editing-{result['backup']}/previous")
+            retained = self.home / result["retained"]
+            self.assertEqual(retained.parent.stat().st_mode & 0o777, 0o700)
+            self.assertTrue(os.path.samestat(retained.stat(), os.fstat(external.fileno())))
+            self.assertEqual(retained.read_bytes(), original + b"after check\n")
+            external.write(b"after return\n")
+        self.assertEqual(retained.read_bytes(), original + b"after check\nafter return\n")
+        self.assertEqual(self.store.detail("sample-1")["body"], "console edit")
+        self.assertEqual([row["id"] for row in self.store.list_skills()], ["sample-1"])
+        self.assertEqual(self.store.compare("sample-1", result["backup"])["sourceRevision"], rev)
+        self.assertEqual(self.store.backups()[0]["id"], result["backup"])
+        self.assertEqual(self.store.backups()[0]["retained"], result["retained"])
+
+    def test_retained_directory_collision_does_not_reuse_existing_directory(self):
+        self.create()
+        before = self.store.detail("sample-1")
+        backup = self.store.backup(["sample-1"])
+        work = self.root / f".editing-{backup['id']}"
+        work.mkdir()
+        with patch.object(self.store, "_save", return_value=backup), self.assertRaises(SkillError):
+            edit_skill(self.store, "sample-1", before["revision"], "console edit")
+        self.assertEqual(self.store.detail("sample-1"), before)
+        self.assertEqual(list(work.iterdir()), [])
 
     def test_edit_checks_final_size_including_header_line_endings_and_other_files(self):
         self.create()
