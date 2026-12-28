@@ -104,7 +104,7 @@ class DownloadTests(unittest.TestCase):
         self.gh = folder / "gh"
         self.attempts = folder / "attempts"
         self.enterContext(patch.dict(os.environ, PATH=str(folder), HOME=str(folder), MIRROR_TOKEN="private"))
-        self.sleep = self.enterContext(patch.object(delivery.time, "sleep"))
+        self.sleep = self.enterContext(patch.object(delivery, "sleep"))
         self.repo = delivery.Repository.__new__(delivery.Repository)
         self.repo.name = "local/fixture"
         self.repo.read_token = "test-token"

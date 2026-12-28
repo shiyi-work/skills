@@ -117,7 +117,7 @@ class LocalRepository(delivery.Repository):
 class PublishTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(redirect_stdout(io.StringIO()))
-        self.sleep = self.enterContext(patch.object(delivery.time, "sleep"))
+        self.sleep = self.enterContext(patch.object(delivery, "sleep"))
         self.commit = "c" * 40
         self.files = artifacts(self.commit)
         self.repo = LocalRepository()
@@ -363,7 +363,7 @@ class LocalSyncTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, env, clear=True))
         self.enterContext(redirect_stdout(io.StringIO()))
         self.enterContext(chdir(root))
-        self.enterContext(patch.object(delivery.time, "sleep"))
+        self.enterContext(patch.object(delivery, "sleep"))
         self.source = LocalRepository(str(root / "source.git"))
         self.target = LocalRepository(str(root / "target.git"))
         # Git 限定 file 协议，同时禁止运行任何 gh 子命令。
@@ -427,6 +427,64 @@ class LocalSyncTests(unittest.TestCase):
         with patch.object(self.target, "push", advance):
             self.assertEqual(delivery.sync_main(self.source, self.target), newer)
         self.assertEqual(self.target.ref(delivery.MAIN), newer)
+
+    def test_main_push_timeout_after_success_does_not_repeat_write(self):
+        push = self.target.push
+
+        def lose_response(oid, ref):
+            push(oid, ref)
+            raise subprocess.TimeoutExpired("git push", 1)
+
+        with patch.object(self.target, "push", side_effect=lose_response) as attempts:
+            self.assertEqual(delivery.sync_main(self.source, self.target), self.head)
+        attempts.assert_called_once_with(self.head, delivery.MAIN)
+        self.assertEqual(self.target.ref(delivery.MAIN), self.head)
+
+    def test_main_push_timeout_before_write_retries_if_both_refs_unchanged(self):
+        push = self.target.push
+
+        def fail_once(oid, ref):
+            if attempts.call_count == 1:
+                raise subprocess.TimeoutExpired("git push", 1)
+            push(oid, ref)
+
+        with patch.object(self.target, "push", side_effect=fail_once) as attempts:
+            self.assertEqual(delivery.sync_main(self.source, self.target), self.head)
+        self.assertEqual(attempts.call_args_list, [call(self.head, delivery.MAIN)] * 2)
+        self.assertEqual(self.target.ref(delivery.MAIN), self.head)
+
+    def test_main_continuous_source_updates_and_timeouts_share_three_attempts(self):
+        heads = [self.head]
+        push = self.target.push
+
+        def advance_and_lose_response(oid, ref):
+            self.assertEqual(oid, heads[-1])
+            push(oid, ref)
+            heads.append(self.commit(f"并发合入 {len(heads)}"))
+            self.push(self.source, heads[-1], ref)
+            raise subprocess.TimeoutExpired("git push", 1)
+
+        with patch.object(self.target, "push", side_effect=advance_and_lose_response) as attempts:
+            with self.assertRaises(ValueError):
+                delivery.sync_main(self.source, self.target)
+        self.assertEqual(attempts.call_count, 3)
+        self.assertEqual(self.target.ref(delivery.MAIN), heads[-2])
+        self.assertEqual(self.source.ref(delivery.MAIN), heads[-1])
+
+    def test_main_push_timeout_with_divergent_target_stops_without_retry(self):
+        delivery.git("switch", "-q", "-c", "private", self.base)
+        independent = self.commit("超时期间个人仓库独有提交")
+
+        def diverge(oid, ref):
+            self.push(self.target, independent, ref)
+            raise subprocess.TimeoutExpired("git push", 1)
+
+        with patch.object(self.target, "push", side_effect=diverge) as attempts:
+            with self.assertRaises(ValueError):
+                delivery.sync_main(self.source, self.target)
+        attempts.assert_called_once_with(self.head, delivery.MAIN)
+        self.assertEqual(self.target.ref(delivery.MAIN), independent)
+        self.assertEqual(self.source.ref(delivery.MAIN), self.head)
 
     def test_release_ref_is_read_back_and_peeled_before_publishing(self):
         # 首次推送轻量标签，或对预检确认的既有附注标签发布草稿，均须保留原对象。

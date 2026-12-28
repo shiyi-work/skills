@@ -10,7 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
-import time
+from time import monotonic, sleep
 import zipfile
 
 if __package__:
@@ -58,7 +58,7 @@ def retry(operation):
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             if attempt == 2:
                 raise
-            time.sleep(2 ** attempt)
+            sleep(2 ** attempt)
 
 
 class Repository:
@@ -160,7 +160,7 @@ class Repository:
         def transfer():
             # gh 负责认证及重定向。只读取声明体积加一个探测字节，避免
             # communicate 无界缓存，同时将整个请求限制在同一个超时窗口内。
-            deadline = time.monotonic() + 90
+            deadline = monotonic() + 90
             data = io.BytesIO()
             with subprocess.Popen(args, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL, env=env) as process:
@@ -168,7 +168,7 @@ class Repository:
                     with selectors.DefaultSelector() as selector:
                         selector.register(process.stdout, selectors.EVENT_READ)
                         while True:
-                            remaining = deadline - time.monotonic()
+                            remaining = deadline - monotonic()
                             if remaining <= 0 or not selector.select(remaining):
                                 raise subprocess.TimeoutExpired(args, 90)
                             chunk = os.read(process.stdout.fileno(), min(65536, size + 1 - data.tell()))
@@ -176,7 +176,7 @@ class Repository:
                                 break
                             data.write(chunk)
                             require(data.tell() <= size, f"{name} 下载超过声明大小")
-                    code = process.wait(timeout=max(0, deadline - time.monotonic()))
+                    code = process.wait(timeout=max(0, deadline - monotonic()))
                     if code:
                         raise subprocess.CalledProcessError(code, args)
                     require(data.tell() == size, f"{name} 下载大小不符")
@@ -202,21 +202,33 @@ def ancestor(old, new):
 
 
 def sync_main(source, target):
-    def advance():
-        for _ in range(3):
-            head = source.fetch(MAIN)
-            old = target.fetch(MAIN)
-            if old != head:
-                require(ancestor(old, head), "个人 main 领先或分叉，保留独有提交，停止同步")
-                if source.ref(MAIN) != head:
-                    continue
-                require(target.ref(MAIN) == old, "个人 main 在预检后发生变化")
+    # 整次同步至多发起三次推送。上游正常推进时，下一轮重新取数并核对快进关系。
+    for attempt in range(3):
+        head = source.fetch(MAIN)
+        old = target.fetch(MAIN)
+        if old != head:
+            require(ancestor(old, head), "个人 main 领先或分叉，保留独有提交，停止同步")
+            if source.ref(MAIN) != head:
+                continue
+            require(target.ref(MAIN) == old, "个人 main 在预检后发生变化")
+            try:
                 target.push(head, MAIN)
-            if target.ref(MAIN) == head and source.ref(MAIN) == head:
-                print(f"main 已对齐 {head}")
-                return head
-        raise ValueError("main 持续变化，需从最新基线补跑")
-    return retry(advance)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                # 服务端可能已经完成快进。先回读两端，避免因响应丢失而重复写入。
+                observed = target.ref(MAIN)
+                current = source.ref(MAIN)
+                require(observed in (old, head), "个人 main 在推送期间发生变化，停止重试")
+                if observed == old:
+                    require(current == head, "推送结果未确认且组织 main 已更新，请在最新基线上补跑")
+                    if attempt == 2:
+                        raise
+                    sleep(2 ** attempt)
+                    continue
+        require(target.ref(MAIN) == head, "个人 main 回读与预期不符")
+        if source.ref(MAIN) == head:
+            print(f"main 已对齐 {head}")
+            return head
+    raise ValueError("main 持续变化，需从最新基线补跑")
 
 
 def tag_ref(version):
@@ -344,7 +356,7 @@ def confirm_latest(repo, version):
     # 发布和附件已经回读成功，仅等待 GitHub 的 latest 视图更新。
     for attempt in range(3):
         if attempt:
-            time.sleep(2 ** attempt)
+            sleep(2 ** attempt)
         try:
             if repo.latest_version() == version:
                 return
