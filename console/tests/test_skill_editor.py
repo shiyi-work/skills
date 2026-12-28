@@ -197,6 +197,38 @@ class SkillEditorTests(unittest.TestCase):
         self.assertEqual(self.store.detail("sample-1"), before)
         self.assertEqual(list(self.root.iterdir()), [self.folder])
 
+    def test_installed_entry_is_verified_against_the_visible_directory(self):
+        link = os.link
+        for change in ("directory", "replace", "in-place"):
+            with self.subTest(change=change):
+                self.create()
+                original = self.entry.read_bytes()
+                rev = self.store.detail("sample-1")["revision"]
+                recovery = []
+
+                def replace_during_install(src, dst, **kwargs):
+                    link(src, dst, **kwargs)
+                    if dst != "SKILL.md":
+                        return
+                    recovery.append(Path(src).parent)
+                    if change == "directory":
+                        self.folder.rename(self.root / "relocated")
+                        self.folder.mkdir()
+                    if change == "replace":
+                        replacement = self.folder / "alternate"
+                        replacement.write_bytes(self.entry.read_bytes())
+                        replacement.replace(self.entry)
+                    else:
+                        self.entry.write_bytes(b"external edit")
+
+                with patch("os.link", replace_during_install), self.assertRaisesRegex(SkillError, "已变化"):
+                    edit_skill(self.store, "sample-1", rev, "console edit")
+                self.assertEqual((recovery[0] / "previous").read_bytes(), original)
+                self.assertTrue((recovery[0] / "proposed").read_bytes().endswith(b"console edit\n"))
+                if change != "replace":
+                    self.assertEqual(self.entry.read_bytes(), b"external edit")
+                self.folder.rename(self.root / change)
+
     def test_late_write_to_open_descriptor_keeps_both_versions(self):
         self.create()
         rev = self.store.detail("sample-1")["revision"]

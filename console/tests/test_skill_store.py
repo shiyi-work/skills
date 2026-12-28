@@ -220,6 +220,43 @@ class SkillStoreTests(unittest.TestCase):
         self.assertTrue(self.entry.read_text().endswith('修改'))
         self.assertEqual(self.store.backups()[0]['kind'], 'auto')
 
+    def test_late_write_to_old_directory_rolls_back_with_edit_intact(self):
+        self.entry.write_text(self.entry.read_text() + '修改')
+        diff = self.store.compare('alpha')
+        rename = Path.rename
+
+        def append_before_install(path, target):
+            if path.name == 'new':
+                external.write(b'late write')
+                external.flush()
+            return rename(path, target)
+
+        with self.entry.open('ab') as external, patch.object(Path, 'rename', append_before_install):
+            with self.assertRaisesRegex(SkillError, '旧目录仍有写入'):
+                self.store.restore('alpha', 'release', diff['revision'], diff['sourceRevision'])
+            self.assertTrue(os.path.samestat(self.entry.stat(), os.fstat(external.fileno())))
+        self.assertTrue(self.entry.read_text().endswith('修改late write'))
+        self.assertEqual(self.store.backups()[0]['kind'], 'auto')
+
+    def test_unfinished_rollback_keeps_old_and_interrupted_directories(self):
+        self.entry.write_text(self.entry.read_text() + '修改')
+        diff = self.store.compare('alpha')
+        rename = Path.rename
+
+        def fail_rollback(path, target):
+            if path.name == 'previous':
+                raise OSError('rollback failed')
+            result = rename(path, target)
+            if path.name == 'new':
+                self.entry.write_text('concurrent edit')
+            return result
+
+        with patch.object(Path, 'rename', fail_rollback), self.assertRaisesRegex(SkillError, '回滚未完成'):
+            self.store.restore('alpha', 'release', diff['revision'], diff['sourceRevision'])
+        work, = self.home.glob('.skill-restore-*')
+        self.assertTrue((work / 'previous/SKILL.md').read_text().endswith('修改'))
+        self.assertEqual((work / 'interrupted/SKILL.md').read_text(), 'concurrent edit')
+
 
 if __name__ == '__main__':
     unittest.main()

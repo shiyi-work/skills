@@ -27,7 +27,9 @@ def _bundle(repo, dest):
     if not isinstance(files, dict) or not files:
         raise ValueError("缺少技能校验清单")
     # 旧版清单只记录内容。新包从 Git 的执行位生成权限，不继承解压工具的默认值。
-    modes = data.get("modes", dict.fromkeys(files, 0o644))
+    modes = data.get("modes")
+    if "modes" not in data and data["version"] in ("v0.5.0", "v0.5.1"):
+        modes = dict.fromkeys(files, 0o644)
     if (not isinstance(modes, dict) or modes.keys() != files.keys()
             or any(type(mode) is not int or mode not in (0o644, 0o755) for mode in modes.values())):
         raise ValueError("无效的发行文件权限")

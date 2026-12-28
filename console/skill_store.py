@@ -358,14 +358,14 @@ class SkillStore:
         installed = False
         try:
             target.write(work / 'new')
+            staged = (work / 'new').lstat()
             if (_snapshot(work / 'new').revision != source_revision
                     or _snapshot(local).revision != revision
                     or self._source(id, source).revision != source_revision):
                 raise SkillError("文件在恢复期间发生变化，请重新对比。")
             local.rename(old)
             try:
-                previous = _snapshot(old)
-                if previous.revision != revision:
+                if _snapshot(old).revision != revision:
                     raise SkillError("目录在恢复期间发生变化，请重新对比。")
                 if os.path.lexists(local):
                     raise SkillError("安装位置出现新目录，已保留现场和自动备份。")
@@ -373,12 +373,21 @@ class SkillStore:
                 installed = True
                 if _snapshot(local).revision != source_revision:
                     raise SkillError("恢复后校验失败。")
+                # 已打开的旧文件即使移走了目录也能被写入，清理前再核验一次。
+                if _snapshot(old).revision != revision:
+                    raise SkillError("恢复期间旧目录仍有写入，请重新对比。")
+                if not os.path.samestat(local.lstat(), staged):
+                    raise SkillError("安装目录已被替换。")
                 complete = True
             except Exception:
-                if installed and os.path.lexists(local):
-                    local.rename(work / 'interrupted')
-                if not os.path.lexists(local):
+                try:
+                    if installed and os.path.lexists(local) and os.path.samestat(local.lstat(), staged):
+                        local.rename(work / 'interrupted')
+                    if os.path.lexists(local):
+                        raise FileExistsError
                     old.rename(local)
+                except OSError:
+                    raise SkillError(f"恢复回滚未完成，已保留 {work.name} 和自动备份，请人工核对。") from None
                 raise
         finally:
             # 回滚未完成或出现并发写入时保留现场及自动备份。

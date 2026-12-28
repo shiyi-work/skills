@@ -102,6 +102,18 @@ class CodexStateTests(unittest.TestCase):
         self.assertTrue(self.state.set_enabled("demo", True))
         self.assertEqual(proc.stdin.write.call_count, 3)
 
+    def test_preserves_an_explicit_path_exception_that_cli_cannot_restore(self):
+        settings = (
+            '[[skills.config]]\nname = "demo"\nenabled = false\n'
+            '[[skills.config]]\npath = "skills/demo/SKILL.md"\nenabled = true\n'
+        )
+        self.config.write_text(settings)
+        proc = self.cli({"id": 1, "result": {"codexHome": str(self.home)}}, self.scan(2, True))
+        with self.assertRaisesRegex(codex_state.StateError, "路径例外"):
+            self.state.set_enabled("demo", False)
+        self.assertEqual(proc.stdin.write.call_count, 3)
+        self.assertEqual(self.config.read_text(), settings)
+
     def test_later_name_enable_allows_removing_a_path_disablement(self):
         self.config.write_text(
             '[[skills.config]]\nname = "demo"\nenabled = false\n'

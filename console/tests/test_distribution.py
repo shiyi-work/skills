@@ -56,6 +56,7 @@ class DistributionTests(unittest.TestCase):
 
     def test_explicit_beta_bundle_does_not_change_git_baseline_policy(self):
         data = json.loads(self.manifest.read_text())
+        data["modes"] = {"skills/demo/SKILL.md": 0o644}
         for tag in ("v0.6.0-beta.1", "v0.6.0-beta.0", "v0.6.0-beta.01", "v0.6.0-rc.1"):
             data["version"] = tag
             self.manifest.write_text(json.dumps(data))
@@ -63,6 +64,14 @@ class DistributionTests(unittest.TestCase):
                 self.assertEqual(version, tag if tag == "v0.6.0-beta.1" else "")
             self.assertIsNone(distribution.STABLE.fullmatch(tag))
         self.assertIsNotNone(distribution.STABLE.fullmatch("v0.5.1"))
+
+    def test_only_legacy_bundles_may_omit_permissions(self):
+        data = json.loads(self.manifest.read_text())
+        for tag in ("v0.5.1", "v0.5.2", "v0.6.0-beta.1"):
+            data["version"] = tag
+            self.manifest.write_text(json.dumps(data))
+            with self.subTest(tag=tag), distribution.baseline(self.repo) as (_, version):
+                self.assertEqual(version, tag if tag == "v0.5.1" else "")
 
     def test_broken_manifest_never_falls_back_to_git_or_local_files(self):
         self.skill.write_bytes(b"changed before loading")

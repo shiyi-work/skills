@@ -70,6 +70,10 @@ jobs:
   publish:
     needs: prepare
     if: needs.prepare.outputs.build == 'true'
+    # 不同版本可并行准备，发布时串行核对最新正式版。
+    concurrency:
+      group: skills-publish
+      queue: max
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

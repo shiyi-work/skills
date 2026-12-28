@@ -176,8 +176,11 @@ class CodexState:
                 # 精确到用户技能入口，避免更改插件或其他同名技能。
                 if live[target]["enabled"] is not enabled:
                     _, names = self._settings()
-                    # 启用时 CLI 会移除路径禁用项，不能替用户解除仍生效的名称禁用。
-                    if enabled and not names.get(live[target]["name"], (-1, True))[1]:
+                    # CLI 启用时会删除路径项，无法还原覆盖名称禁用的显式启用例外。
+                    # 即使写接口返回成功，重新扫描也会再次停用。不要破坏原有例外。
+                    if not names.get(live[target]["name"], (-1, True))[1]:
+                        if not enabled:
+                            raise StateError("此技能由路径例外启用，停用后无法自动恢复例外。请先在 Codex 中核对名称规则。")
                         raise StateError("此技能被名称规则禁用，请先在 Codex 中核对该规则。")
                     params = {"path": str(entries[target]), "enabled": enabled}
                     result = await call("skills/config/write", params, 3)

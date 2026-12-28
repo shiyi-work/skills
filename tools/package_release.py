@@ -36,7 +36,7 @@ def build(ref: str, output: Path) -> Path:
 
     # 只打包提交中的发行路径，避免包含本机虚拟环境、测试目录和生成文件。
     candidates = git("ls-tree", "-r", "--name-only", "-z", sha, "--", "console").decode().split("\0")
-    runtime = [p for p in candidates if re.fullmatch(r"console/[^/]+\.py|console/static/.+\.(js|css|html|svg)", p)]
+    runtime = [p for p in candidates if re.fullmatch(r"console/[a-z_]+\.py|console/static/[a-z_-]+\.(js|css|html|svg)", p)]
     with tempfile.TemporaryDirectory(dir=output) as tmp:
         archive = Path(tmp) / target.name
         git("archive", "--format=zip", "--prefix=" + prefix, "-o", str(archive),

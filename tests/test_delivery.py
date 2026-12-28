@@ -26,17 +26,22 @@ SPEC = dict(tag_name=VERSION, name="版本标题", body="原始说明\n第二行
 AUTHOR = "fixture[bot]"
 
 
-def artifacts(commit, version=VERSION):
+def artifacts(commit, version=VERSION, *, root_version=None, path="skills/demo/SKILL.md",
+              include_manifest=True, mode=0o644):
     name = f"skills-{version}.zip"
-    prefix = f"skills-{version}/"
-    path, content = "skills/demo/SKILL.md", b"demo"
-    manifest = dict(version=version, commit=commit, files={path: hashlib.sha256(content).hexdigest()},
-                    modes={path: 0o644})
+    prefix = f"skills-{root_version or version}/"
+    content = b"demo"
+    manifest = dict(version=version, commit=commit, files={path: hashlib.sha256(content).hexdigest()})
+    if mode is not None:
+        manifest["modes"] = {path: mode}
     output = io.BytesIO()
     with zipfile.ZipFile(output, "w") as archive:
         archive.comment = commit.encode()
-        archive.writestr(prefix + path, content)
-        archive.writestr(prefix + "RELEASE.json", json.dumps(manifest))
+        entry = zipfile.ZipInfo(prefix + path)
+        entry.external_attr = 0o100644 << 16
+        archive.writestr(entry, content)
+        if include_manifest:
+            archive.writestr(prefix + "RELEASE.json", json.dumps(manifest))
     data = output.getvalue()
     return {name: data, "SHA256SUMS": f"{hashlib.sha256(data).hexdigest()}  {name}\n".encode()}
 
@@ -171,6 +176,52 @@ class PublishTests(unittest.TestCase):
             self.publish()
         self.assertFalse(self.repo.writes)
 
+    def test_correct_sha256_does_not_excuse_invalid_package_structure(self):
+        # 每个变体都重新计算 ZIP 外部摘要，确保拒绝原因是内部结构或权限。
+        for variant in (
+            dict(root_version="v1.2.4"),
+            dict(include_manifest=False),
+            dict(mode=None),
+            dict(mode=0o755),
+            dict(path="skills/demo/README.md"),
+        ):
+            with self.subTest(**variant):
+                self.repo = LocalRepository()
+                self.files = artifacts(self.commit, **variant)
+                with self.assertRaises(ValueError):
+                    self.publish()
+                self.assertFalse(self.repo.writes)
+
+    def test_legacy_formats_are_only_accepted_for_their_historical_versions(self):
+        for version, options in (
+            ("v0.4.0", dict(include_manifest=False)),
+            ("v0.5.1", dict(mode=None)),
+        ):
+            with self.subTest(version=version):
+                files = artifacts(self.commit, version, **options)
+                delivery.verify_files(version, self.commit, files)
+                with self.assertRaises(ValueError):
+                    delivery.verify_files(version, self.commit, files, new_build=True)
+        for version, options in (
+            ("v0.5.1", dict(include_manifest=False)),
+            ("v0.4.0", dict(root_version="v0.3.1", include_manifest=False)),
+        ):
+            with self.subTest(version=version, **options), self.assertRaises(ValueError):
+                delivery.verify_files(version, self.commit, artifacts(self.commit, version, **options))
+
+    def test_publishing_an_older_version_cannot_move_latest_backwards(self):
+        # v1.2.10 按语义版本高于 v1.2.3，不能使用字符串比较。
+        self.repo.latest = "v1.2.10"
+        self.publish()
+        self.assertFalse(self.repo.row["draft"])
+        self.assertEqual(self.repo.latest, "v1.2.10")
+
+    def test_newer_version_can_become_latest(self):
+        self.repo.latest = "v1.2.2"
+        self.publish()
+        self.assertFalse(self.repo.row["draft"])
+        self.assertEqual(self.repo.latest, VERSION)
+
     def test_changed_draft_after_upload_is_not_published(self):
         upload = self.repo.upload
 
@@ -182,6 +233,7 @@ class PublishTests(unittest.TestCase):
             self.publish()
         self.assertTrue(self.repo.row["draft"])
         self.assertNotIn("PATCH", self.repo.writes)
+        self.assertEqual(self.repo.writes, ["POST", "SHA256SUMS"])
 
 
 class LocalSyncTests(unittest.TestCase):

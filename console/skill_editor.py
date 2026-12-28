@@ -71,16 +71,20 @@ def create_skill(store, skill_id: str, title: str, description: str, body: str) 
     return {"id": skill_id}
 
 
-def _install_entry(fd, pending, previous, tree):
+def _install_entry(folder, fd, pending, previous, tree, content):
     # 在移走入口前确认文件系统支持独占安装和回滚需要的硬链接。
     probe = pending.with_name("probe")
     os.link(pending, probe, follow_symlinks=False)
     probe.unlink()
+    staged = pending.stat()
+    if not os.path.samestat(folder.lstat(), os.fstat(fd)):
+        raise SkillError(_CONFLICT)
     # 扫描附件期间其他编辑器可能已经换掉入口。先移走实际入口，再核对即将替换的内容。
     os.replace("SKILL.md", previous, src_dir_fd=fd)
     try:
         raw, info = _read(None, previous, FILE_LIMIT)
-        if raw != tree.data["SKILL.md"] or (info.st_mode & 0o777) != tree.modes["SKILL.md"]:
+        if (raw != tree.data["SKILL.md"] or (info.st_mode & 0o777) != tree.modes["SKILL.md"]
+                or not os.path.samestat(folder.lstat(), os.fstat(fd))):
             raise SkillError(_CONFLICT)
         # 目标路径若被另一位写入者占用，link 会失败，不会覆盖它。
         os.link(pending, "SKILL.md", dst_dir_fd=fd, follow_symlinks=False)
@@ -91,6 +95,19 @@ def _install_entry(fd, pending, previous, tree):
             raise SkillError(f"无法还原入口，已保留 skills/{previous.parent.name}/previous，请人工核对。") from None
         previous.unlink()
         raise
+    # 释放暂存硬链接后，按原目录句柄回读内容，并确认用户当前看到的仍是同一入口。
+    pending.unlink()
+    try:
+        actual, entry = _read(fd, "SKILL.md", FILE_LIMIT)
+        if (actual != content or not os.path.samestat(entry, staged)
+                or not os.path.samestat((folder / "SKILL.md").lstat(), staged)
+                or not os.path.samestat(folder.lstat(), os.fstat(fd))):
+            raise SkillError(_CONFLICT)
+    except (OSError, SkillError):
+        # 外部刚写入的目录和入口保持原样，不用旧版覆盖它。
+        (previous.parent / "proposed").write_bytes(content)
+        raise SkillError(f"保存时目录或入口已变化，已保留 skills/{previous.parent.name}/"
+                         " 中的 previous 和 proposed，请人工核对。") from None
     # 外部程序可能在入口被移走前已打开旧文件，随后才完成写入。
     after = previous.stat()
     if after.st_size != info.st_size or after.st_ctime_ns != info.st_ctime_ns:
@@ -137,9 +154,9 @@ def edit_skill(store, skill_id: str, revision: str, body: str) -> dict:
         # 编辑期间外部工具可能更新目录。再次核对整个目录并绑定目标目录句柄。
         fd = os.open(folder, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
         try:
-            if _snapshot(folder).revision != revision or not os.path.samestat(folder.lstat(), os.fstat(fd)):
+            if _snapshot(folder).revision != revision:
                 raise SkillError(_CONFLICT)
-            _install_entry(fd, pending, previous, tree)
+            _install_entry(folder, fd, pending, previous, tree, content)
         finally:
             os.close(fd)
     finally:

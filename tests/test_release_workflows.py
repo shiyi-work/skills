@@ -62,6 +62,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("package_release.py", json.dumps(sync))
         self.assertEqual(json.dumps(release).count("package_release.py"), 1)
         self.assertIn("inputs.version", release["concurrency"]["group"])
+        self.assertEqual(jobs["publish"]["concurrency"], {"group": "skills-publish", "queue": "max"})
         self.assertEqual(sync["jobs"]["mirror"]["concurrency"]["queue"], "max")
         app = next(s["with"] for s in sync["jobs"]["mirror"]["steps"] if s.get("id") == "app")
         self.assertEqual(f"{app['owner']}/{app['repositories']}", d.TARGET)

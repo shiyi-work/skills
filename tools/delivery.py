@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,8 @@ MAIN = "refs/heads/main"
 VERSION = re.compile(r"v(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-beta\.[1-9]\d*)?", re.ASCII)
 SHA = re.compile(r"[a-f0-9]{40}")
 FIELDS = ("tag_name", "name", "body", "prerelease")
+NO_MANIFEST = {"v0.1.0", "v0.2.0", "v0.3.0", "v0.3.1", "v0.4.0"}
+NO_MODES = {"v0.5.0", "v0.5.1"}
 
 
 def require(condition, message):
@@ -30,7 +33,10 @@ def run(*args, token="", data=None):
     env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "MIRROR_TOKEN")}
     if token:
         env["GH_TOKEN"] = token
-    return subprocess.run(args, input=data, stdout=subprocess.PIPE, check=True, env=env, timeout=90).stdout
+    # gh 下载失败时可能把临时签名地址写入 stderr，避免它进入公开的 Actions 日志。
+    stderr = subprocess.PIPE if args[0] == "gh" else None
+    return subprocess.run(args, input=data, stdout=subprocess.PIPE, stderr=stderr, check=True,
+                          env=env, timeout=90).stdout
 
 
 def git(*args):
@@ -148,7 +154,7 @@ def ensure_tag(repo, ref, oid):
     retry(create)
 
 
-def verify_files(version, commit, files):
+def verify_files(version, commit, files, *, new_build=False):
     name = f"skills-{version}.zip"
     require(set(files) == {"SHA256SUMS", name}, "附件清单不一致")
     digest = hashlib.sha256(files[name]).hexdigest()
@@ -156,13 +162,32 @@ def verify_files(version, commit, files):
     with zipfile.ZipFile(io.BytesIO(files[name])) as package:
         require(package.comment == commit.encode() and package.testzip() is None, "ZIP 提交或完整性不符")
         prefix = f"skills-{version}/"
-        # 早期正式包没有内嵌清单，仍须验证原始 ZIP 提交、逐文件内容及外部校验值。
-        if prefix + "RELEASE.json" in package.namelist():
-            manifest = json.loads(package.read(prefix + "RELEASE.json"))
-            require(manifest["version"] == version and manifest["commit"] == commit, "发行清单不符")
-            hashes = {p[len(prefix):]: hashlib.sha256(package.read(p)).hexdigest()
-                      for p in package.namelist() if p.startswith(prefix + "skills/") and not p.endswith("/")}
-            require(hashes and hashes == manifest["files"], "技能文件与清单不一致")
+        members = package.infolist()
+        require(len(members) == len(set(package.namelist())), "ZIP 有重复路径")
+        hashes, modes = {}, {}
+        for member in members:
+            path = member.filename
+            mode = member.external_attr >> 16
+            require(path.startswith(prefix) and "\\" not in path
+                    and all(s not in ("", ".", "..") for s in path.removesuffix("/").split("/"))
+                    and not stat.S_ISLNK(mode), "ZIP 版本目录或路径不符")
+            relative = path[len(prefix):]
+            if relative.startswith("skills/") and not member.is_dir():
+                hashes[relative] = hashlib.sha256(package.read(member)).hexdigest()
+                modes[relative] = 0o755 if mode & stat.S_IXUSR else 0o644
+        # 仅兼容已发布的历史格式。所有新构建都要提供内容和权限清单。
+        manifest_name = prefix + "RELEASE.json"
+        if new_build or version not in NO_MANIFEST or manifest_name in package.namelist():
+            require(manifest_name in package.namelist(), "缺少发行清单 RELEASE.json")
+            manifest = json.loads(package.read(manifest_name))
+            require(isinstance(manifest, dict) and manifest.get("version") == version
+                    and manifest.get("commit") == commit, "发行清单不符")
+            require(hashes == manifest.get("files"), "技能文件与清单不一致")
+            if new_build or version not in NO_MODES or "modes" in manifest:
+                require(modes == manifest.get("modes") and all(type(m) is int for m in manifest["modes"].values()),
+                        "技能文件权限与清单不一致")
+        require(hashes and all(f"skills/{p.split('/')[1]}/SKILL.md" in hashes for p in hashes),
+                "ZIP 缺少技能入口 SKILL.md")
     print(f"{version} {commit} {name} SHA256 {digest}")
 
 
@@ -183,6 +208,15 @@ def metadata(row):
     return {key: row[key] for key in FIELDS}
 
 
+def should_promote(repo, version):
+    # 两端已有正式版。补跑较早版本时，不能把 latest 从新版本移走。
+    current = repo.api("/releases/latest")["tag_name"]
+    if not current:
+        return True
+    require(VERSION.fullmatch(current) and "-" not in current, "无法判断最新正式版")
+    return tuple(map(int, version[1:].split("."))) > tuple(map(int, current[1:].split(".")))
+
+
 def publish(repo, spec, files, commit, oid, latest, author):
     version = spec["tag_name"]
     ref = tag_ref(version)
@@ -200,6 +234,10 @@ def publish(repo, spec, files, commit, oid, latest, author):
             require(row["author"]["login"] == author, "同名草稿归属不同，保留草稿并停止")
             with tempfile.TemporaryDirectory() as tmp:
                 for name in sorted(files.keys() - actual.keys()):
+                    current = repo.release(version)
+                    require(current and current["draft"] and current["id"] == row["id"]
+                            and current["author"]["login"] == author and metadata(current) == spec
+                            and repo.ref(ref) == oid, "上传前草稿或标签发生变化")
                     file = Path(tmp) / name
                     file.write_bytes(files[name])
                     repo.upload(version, file)
@@ -207,8 +245,9 @@ def publish(repo, spec, files, commit, oid, latest, author):
             require(draft and draft["draft"] and draft["id"] == row["id"]
                     and metadata(draft) == spec and read_assets(repo, draft) == files
                     and repo.ref(ref) == oid, "发布前复核失败，保留草稿")
+            promote = latest and not spec["prerelease"] and should_promote(repo, version)
             repo.api(f"/releases/{draft['id']}", "PATCH",
-                     {"draft": False, "make_latest": "true" if latest else "false"})
+                     {"draft": False, "make_latest": "true" if promote else "false"})
         final = repo.release(version)
         require(final and not final["draft"] and final["published_at"] and final["id"] == row["id"]
                 and metadata(final) == spec and read_assets(repo, final) == files
@@ -292,7 +331,7 @@ def main():
 
     folder = Path(sys.argv[2])
     files = {p.name: p.read_bytes() for p in folder.iterdir()}
-    verify_files(version, commit, files)
+    verify_files(version, commit, files, new_build=True)
     if not existing:
         require(not row, "同名 Release 存在但标签缺失")
         ensure_tag(source, tag_ref(version), commit)

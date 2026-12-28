@@ -57,6 +57,9 @@ class PackageReleaseTests(unittest.TestCase):
         excluded = {
             "console/tests/test_server.py": b"# tests",
             "console/.venv/bin/python": b"local",
+            "console/.workspace.py": b"local",
+            "console/static/.local.js": b"local",
+            "console/static/tests/test.js": b"test",
             "tools/example.py": b"# helper",
         }
         for path, content in {**self.skills, **self.runtime, **excluded}.items():
