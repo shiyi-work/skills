@@ -13,6 +13,13 @@ import tempfile
 import time
 import zipfile
 
+if __package__:
+    from . import package_release
+else:
+    # Actions 以 python -I 运行脚本，仅从本提交的 tools 目录加载打包规则。
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import package_release
+
 SOURCE = "shiyi-work/skills"
 TARGET = "shiyi-log/skills"
 IDS = {SOURCE: 1503371727, TARGET: 1495808016}
@@ -74,6 +81,42 @@ class Repository:
         self.writable()
         return json.loads(run("gh", "api", endpoint, "--method", method, "--input", "-",
                               token=self.token, data=json.dumps(body).encode()))
+
+    def latest_version(self):
+        # 首次正式发布前 GitHub 返回 404。只解析 --include 的 HTTP 状态行，
+        # 不能把异常文本、响应正文里的数字或空响应当作「尚无正式版」。
+        def response(raw):
+            headers, separator, body = (raw or b"").replace(b"\r\n", b"\n").partition(b"\n\n")
+            status = re.fullmatch(rb"HTTP/\d(?:\.\d)? ([0-9]{3})(?: .*)?", headers.split(b"\n", 1)[0])
+            return (int(status[1]) if status and separator else None), body
+
+        def query():
+            try:
+                raw = run("gh", "api", f"repos/{self.name}/releases/latest", "--include", token=self.read_token)
+            except subprocess.CalledProcessError as error:
+                code, _ = response(error.stdout)
+                if code == 404:
+                    return None
+                if code is None or code == 429 or 500 <= code < 600:
+                    raise
+                raise ValueError(f"{self.name} 查询最新正式版失败（HTTP {code}）") from None
+            code, body = response(raw)
+            require(code == 200, "无法核实最新正式版的 HTTP 响应")
+            try:
+                row = json.loads(body)
+            except ValueError:
+                raise ValueError("最新正式版响应不是有效 JSON") from None
+            tag = row.get("tag_name") if isinstance(row, dict) else None
+            require(isinstance(tag, str) and VERSION.fullmatch(tag) and "-" not in tag
+                    and row.get("draft") is False and row.get("prerelease") is False
+                    and row.get("published_at"), "最新正式版响应无效")
+            return tag
+
+        try:
+            return retry(query)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            # 读取已重试，阻止外层发布重试再次提交整套写操作。
+            raise ValueError(f"{self.name} 查询最新正式版多次失败，停止发布") from None
 
     def writable(self):
         require(self.token, f"{self.name} 尚未配置专用镜像 App，请检查写入授权或由组织镜像服务补跑")
@@ -188,6 +231,8 @@ def verify_files(version, commit, files, *, new_build=False):
                         "技能文件权限与清单不一致")
         require(hashes and all(f"skills/{p.split('/')[1]}/SKILL.md" in hashes for p in hashes),
                 "ZIP 缺少技能入口 SKILL.md")
+        if new_build:
+            package_release.verify_payload(package, prefix, package_release.release_entries(commit))
     print(f"{version} {commit} {name} SHA256 {digest}")
 
 
@@ -209,9 +254,9 @@ def metadata(row):
 
 
 def should_promote(repo, version):
-    # 两端已有正式版。补跑较早版本时，不能把 latest 从新版本移走。
-    current = repo.api("/releases/latest")["tag_name"]
-    if not current:
+    # 仅首次正式发布或版本递增时更新 latest。
+    current = repo.latest_version()
+    if current is None:
         return True
     require(VERSION.fullmatch(current) and "-" not in current, "无法判断最新正式版")
     return tuple(map(int, version[1:].split("."))) > tuple(map(int, current[1:].split(".")))
@@ -268,7 +313,7 @@ def sync_release(source, target, version, expected, author):
     verify_files(version, commit, files)
     require(source.ref(ref) == oid, "组织标签发生变化")
     ensure_tag(target, ref, oid)
-    latest = not row["prerelease"] and source.api("/releases/latest")["tag_name"] == version
+    latest = not row["prerelease"] and source.latest_version() == version
     publish(target, metadata(row), files, commit, oid, latest, author)
     final = source.release(version)
     require(final and not final["draft"] and metadata(final) == metadata(row) and read_assets(source, final) == files

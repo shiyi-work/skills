@@ -1,5 +1,6 @@
 """在隔离的本地 Git 仓库中从提交试打包，再按控制台的读取流程核实成品。"""
 
+from copy import copy
 import hashlib
 import json
 import os
@@ -9,14 +10,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 with patch.object(sys, "path", [str(ROOT), str(ROOT / "tests"), *sys.path]):
     from console.distribution import baseline
     from test_branch_sync_git import isolated_git_env
-    from tools import package_release
+    from tools import delivery, package_release
 
 
 class PackageReleaseTests(unittest.TestCase):
@@ -49,6 +50,7 @@ class PackageReleaseTests(unittest.TestCase):
             "console/LICENSE-lucide.txt": b"License",
             "console/requirements.txt": b"PyYAML\n",
             "console/server.py": b"# server\n",
+            "console/launch.py": b"# launcher\n",
             "console/static/app.js": b"// app\n",
             "console/static/index.html": b"<html></html>",
             "console/static/style.css": b"body{}",
@@ -95,6 +97,8 @@ class PackageReleaseTests(unittest.TestCase):
         digest = hashlib.sha256(target.read_bytes()).hexdigest()
         self.assertEqual((self.output / "SHA256SUMS").read_bytes(), f"{digest}  {target.name}\n".encode())
         self.assertEqual(set(self.output.iterdir()), {target, self.output / "SHA256SUMS"})
+        delivery.verify_files(version, self.sha, {p.name: p.read_bytes() for p in self.output.iterdir()},
+                              new_build=True)
         prefix = f"skills-{version}/"
         expected = {**self.runtime, **self.skills}
         modes = {p: 0o755 if p.endswith("/run.sh") else 0o644 for p in self.skills}
@@ -164,6 +168,46 @@ class PackageReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "可执行权限"):
             package_release.build("HEAD", self.output)
         self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_incomplete_or_changed_runtime_stops_publish_before_tag(self):
+        original = package_release.build(self.sha, self.output)
+        received = self.root / "received"
+        received.mkdir()
+        source = Mock()
+        source.release.return_value = None
+        self.enterContext(patch.dict(os.environ, dict(
+            VERSION="v1.2.3", COMMIT=self.sha, TITLE="测试", NOTES="测试说明",
+            GITHUB_EVENT_NAME="workflow_dispatch",
+        )))
+        self.enterContext(patch.object(sys, "argv", ["delivery", "publish", str(received)]))
+        self.enterContext(patch.object(delivery, "context", return_value=source))
+        self.enterContext(patch.object(delivery, "preflight", return_value=None))
+        with zipfile.ZipFile(original) as src:
+            for action, path in (("drop", package_release.LAUNCHER), ("drop", "console/server.py"),
+                                 ("drop", "console/static/style.css"), ("chmod", package_release.LAUNCHER),
+                                 ("change", "console/server.py")):
+                with self.subTest(action=action, path=path):
+                    target = received / original.name
+                    with zipfile.ZipFile(target, "w") as dest:
+                        dest.comment = src.comment
+                        for entry in src.infolist():
+                            member = copy(entry)
+                            data = src.read(entry)
+                            if member.filename == "skills-v1.2.3/" + path:
+                                if action == "drop":
+                                    continue
+                                if action == "chmod":
+                                    member.external_attr = 0o100644 << 16
+                                if action == "change":
+                                    data = b"changed"
+                            dest.writestr(member, data)
+                    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+                    (received / "SHA256SUMS").write_text(f"{digest}  {target.name}\n")
+                    with self.assertRaisesRegex(ValueError, "ZIP .*不符"):
+                        delivery.main()
+                    source.ref.assert_not_called()
+                    source.push.assert_not_called()
+                    source.api.assert_not_called()
 
 
 if __name__ == "__main__":

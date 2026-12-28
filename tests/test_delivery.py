@@ -53,6 +53,7 @@ class LocalRepository(delivery.Repository):
         self.url = url
         self.name = "local"
         self.token = "local-only"
+        self.read_token = self.token
         self.oid = "a" * 40
         self.row = None
         self.files = {}
@@ -66,6 +67,9 @@ class LocalRepository(delivery.Repository):
     def release(self, version):
         if self.row and self.row["tag_name"] == version:
             return deepcopy(self.row)
+
+    def latest_version(self):
+        return self.latest
 
     def seed(self, spec, files, draft=False):
         self.row = dict(spec, id=17, author={"login": AUTHOR}, draft=draft,
@@ -89,8 +93,6 @@ class LocalRepository(delivery.Repository):
             raise subprocess.TimeoutExpired("local fixture", 1)
 
     def api(self, path, method="GET", body=None):
-        if method == "GET" and path == "/releases/latest":
-            return {"tag_name": self.latest}
         if method == "POST" and path == "/releases" and not self.row and body["draft"]:
             self.seed(body, {}, draft=True)
         elif method == "PATCH" and path == "/releases/17" and self.row["draft"] and not body["draft"]:
@@ -222,6 +224,70 @@ class PublishTests(unittest.TestCase):
         self.assertFalse(self.repo.row["draft"])
         self.assertEqual(self.repo.latest, VERSION)
 
+    @staticmethod
+    def gh_error(status):
+        # gh api --include 把 HTTP 状态与响应写到 stdout，非 2xx 时退出码为 1。
+        output = (f"HTTP/2.0 {status}\r\nContent-Type: application/json\r\n\r\n"
+                  '{"message":"fixture-private-404"}').encode()
+        return subprocess.CalledProcessError(1, ["gh", "api"], output=output,
+                                             stderr=b"gh: fixture-private-404")
+
+    def check_latest_with_gh(self, responses):
+        self.enterContext(patch.object(LocalRepository, "latest_version", delivery.Repository.latest_version))
+        return self.enterContext(patch.object(delivery, "run", side_effect=responses))
+
+    def test_first_release_accepts_confirmed_latest_404(self):
+        gh = self.check_latest_with_gh([self.gh_error("404 Not Found")])
+        self.publish()
+        gh.assert_called_once_with("gh", "api", "repos/local/releases/latest", "--include",
+                                   token=self.repo.read_token)
+        self.assertFalse(self.repo.row["draft"])
+        self.assertEqual(self.repo.latest, VERSION)
+        self.sleep.assert_not_called()
+
+    def test_latest_permission_or_transport_failure_keeps_draft(self):
+        for failure, attempts in (
+            (self.gh_error("403 Forbidden"), 1),
+            (self.gh_error("502 Bad Gateway"), 3),
+            (subprocess.TimeoutExpired(["gh", "api"], 90), 3),
+            (subprocess.CalledProcessError(1, ["gh", "api"], output=b'{"status":404}',
+                                           stderr=b"fixture-private-404"), 3),
+        ):
+            with self.subTest(failure=failure), patch.object(
+                LocalRepository, "latest_version", delivery.Repository.latest_version
+            ), patch.object(delivery, "run", side_effect=failure) as gh:
+                self.repo = LocalRepository()
+                self.repo.latest = "v1.2.10"
+                with self.assertRaises(ValueError) as raised:
+                    self.publish()
+                self.assertNotIn("fixture-private", str(raised.exception))
+                self.assertEqual(gh.call_count, attempts)
+                self.assertTrue(self.repo.row["draft"])
+                self.assertEqual(self.repo.latest, "v1.2.10")
+                self.assertNotIn("PATCH", self.repo.writes)
+
+    def test_recovered_latest_query_respects_higher_existing_version(self):
+        response = b'HTTP/1.1 200 OK\nContent-Type: application/json\n\n' + json.dumps(dict(
+            tag_name="v1.2.10", draft=False, prerelease=False, published_at="2026-01-01",
+        )).encode()
+        self.repo.latest = "v1.2.10"
+        gh = self.check_latest_with_gh([self.gh_error("503 Service Unavailable"), response])
+        self.publish()
+        self.assertEqual(gh.call_count, 2)
+        self.assertFalse(self.repo.row["draft"])
+        self.assertEqual(self.repo.latest, "v1.2.10")
+
+    def test_malformed_latest_success_never_promotes_or_publishes(self):
+        self.enterContext(patch.object(LocalRepository, "latest_version", delivery.Repository.latest_version))
+        for body in (b"not-json", b"[]", b"{}", b'{"tag_name":null}',
+                     b'{"tag_name":"v1.2.3-beta.1","draft":false,"prerelease":true,"published_at":"2026-01-01"}'):
+            with self.subTest(body=body), patch.object(delivery, "run", return_value=b"HTTP/2.0 200 OK\n\n" + body):
+                self.repo = LocalRepository()
+                with self.assertRaises(ValueError):
+                    self.publish()
+                self.assertTrue(self.repo.row["draft"])
+                self.assertNotIn("PATCH", self.repo.writes)
+
     def test_changed_draft_after_upload_is_not_published(self):
         upload = self.repo.upload
 
@@ -342,7 +408,8 @@ class LocalSyncTests(unittest.TestCase):
         self.target.latest = VERSION
         spec = dict(SPEC, tag_name=beta, prerelease=True)
         self.source.seed(spec, artifacts(self.head, beta))
-        with patch.object(self.source, "api", side_effect=AssertionError):
+        with patch.object(self.source, "latest_version", side_effect=AssertionError), \
+                patch.object(self.target, "latest_version", side_effect=AssertionError):
             delivery.sync_release(self.source, self.target, beta, self.head, AUTHOR)
         self.assertEqual(self.target.ref(ref), self.head)
         self.assertEqual(delivery.metadata(self.target.row), spec)
