@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -137,7 +137,46 @@ class PublishTests(unittest.TestCase):
                 self.assertFalse(self.repo.row["draft"])
                 self.assertEqual(self.repo.row["target_commitish"], self.commit)
                 self.assertEqual(self.repo.latest, VERSION)
-        self.assertEqual(self.sleep.call_count, 3)
+        # POST 和上传会回读后补齐，PATCH 超时直接进入只读核验。
+        self.assertEqual(self.sleep.call_count, 2)
+
+    def test_final_read_timeout_does_not_repeat_publish_or_demote_latest(self):
+        release = self.repo.release
+        failed = False
+
+        def read(version):
+            nonlocal failed
+            if not failed and "PATCH" in self.repo.writes:
+                failed = True
+                raise subprocess.TimeoutExpired("final read", 1)
+            return release(version)
+
+        with patch.object(self.repo, "release", read):
+            self.publish()
+        self.assertTrue(failed)
+        self.assertEqual(self.repo.writes.count("PATCH"), 1)
+        self.assertEqual(self.repo.latest, VERSION)
+        self.assertFalse(self.repo.row["draft"])
+
+    def test_publication_not_confirmed_if_latest_did_not_advance(self):
+        with patch.object(self.repo, "latest_version", return_value="v1.2.2"), \
+                self.assertRaisesRegex(ValueError, "最新正式版"):
+            self.publish()
+        self.assertEqual(self.repo.writes.count("PATCH"), 1)
+
+    def test_failed_publish_keeps_draft_without_automatic_second_patch(self):
+        api = self.repo.api
+
+        def fail_patch(path, method, body):
+            if method == "PATCH":
+                raise subprocess.TimeoutExpired("publish", 1)
+            return api(path, method, body)
+
+        with patch.object(self.repo, "api", side_effect=fail_patch) as request, \
+                self.assertRaisesRegex(ValueError, "发布后回读失败"):
+            self.publish()
+        self.assertEqual([c.args[1] for c in request.call_args_list], ["POST", "PATCH"])
+        self.assertTrue(self.repo.row["draft"])
 
     def test_preserve_foreign_draft_conflicting_assets_and_published_release(self):
         for case in ("author", "body", "prerelease", "asset", "tag", "published_incomplete"):
@@ -237,10 +276,13 @@ class PublishTests(unittest.TestCase):
         return self.enterContext(patch.object(delivery, "run", side_effect=responses))
 
     def test_first_release_accepts_confirmed_latest_404(self):
-        gh = self.check_latest_with_gh([self.gh_error("404 Not Found")])
+        published = b'HTTP/2.0 200 OK\r\n\r\n' + json.dumps(dict(
+            tag_name=VERSION, draft=False, prerelease=False, published_at="2026-01-01",
+        )).encode()
+        gh = self.check_latest_with_gh([self.gh_error("404 Not Found"), published])
         self.publish()
-        gh.assert_called_once_with("gh", "api", "repos/local/releases/latest", "--include",
-                                   token=self.repo.read_token)
+        self.assertEqual(gh.call_args_list, [call("gh", "api", "repos/local/releases/latest",
+                                                  "--include", token=self.repo.read_token)] * 2)
         self.assertFalse(self.repo.row["draft"])
         self.assertEqual(self.repo.latest, VERSION)
         self.sleep.assert_not_called()

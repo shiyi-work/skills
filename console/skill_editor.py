@@ -1,15 +1,20 @@
 """在用户技能目录新建技能或按版本编辑 Markdown 正文。"""
 
+import ctypes
+import errno
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 
 import yaml
 
 if __package__:
+    from .skill_metadata import load_frontmatter
     from .skill_store import FILE_LIMIT, SkillError, _name, _read, _safe_io, _snapshot
 else:
+    from skill_metadata import load_frontmatter
     from skill_store import FILE_LIMIT, SkillError, _name, _read, _safe_io, _snapshot
 
 
@@ -71,48 +76,61 @@ def create_skill(store, skill_id: str, title: str, description: str, body: str) 
     return {"id": skill_id}
 
 
-def _install_entry(folder, fd, pending, previous, tree, content):
-    # 在移走入口前确认文件系统支持独占安装和回滚需要的硬链接。
-    probe = pending.with_name("probe")
-    os.link(pending, probe, follow_symlinks=False)
-    probe.unlink()
-    staged = pending.stat()
-    if not os.path.samestat(folder.lstat(), os.fstat(fd)):
+def _exchange(fd, slot):
+    """一次系统调用交换两个已存在的入口，进程中断也不会留下缺失的 SKILL.md。"""
+    unsupported = "当前系统或文件系统不支持原子交换，无法保存技能。"
+    symbol = {"darwin": "renameatx_np", "linux": "renameat2"}.get(sys.platform)
+    swap = getattr(ctypes.CDLL(None, use_errno=True), symbol, None) if symbol else None
+    if swap is None:
+        raise SkillError(unsupported)
+    swap.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    swap.restype = ctypes.c_int
+    # Darwin 的 RENAME_SWAP 与 Linux 的 RENAME_EXCHANGE 均为 0x02。
+    # slot 是控制台创建的绝对路径，只有相对的 SKILL.md 依赖技能目录句柄。
+    if swap(fd, b"SKILL.md", fd, os.fsencode(slot), 0x02) != 0:
+        error = ctypes.get_errno()
+        if error in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EXDEV):
+            raise SkillError(unsupported)
+        raise OSError(error, os.strerror(error))
+
+
+def _matches(actual, expected):
+    return os.path.samestat(actual, expected) and (actual.st_mode & 0o777) == (expected.st_mode & 0o777)
+
+
+def _verify_entry(folder, fd, expected, content):
+    actual, entry = _read(fd, "SKILL.md", FILE_LIMIT)
+    if (actual != content or not _matches(entry, expected)
+            or not _matches((folder / "SKILL.md").lstat(), expected)
+            or not os.path.samestat(folder.lstat(), os.fstat(fd))):
         raise SkillError(_CONFLICT)
-    # 扫描附件期间其他编辑器可能已经换掉入口。先移走实际入口，再核对即将替换的内容。
-    os.replace("SKILL.md", previous, src_dir_fd=fd)
+
+
+def _verify_exchange(folder, fd, previous, original, staged, raw, content):
     try:
-        raw, info = _read(None, previous, FILE_LIMIT)
-        if (raw != tree.data["SKILL.md"] or (info.st_mode & 0o777) != tree.modes["SKILL.md"]
-                or not os.path.samestat(folder.lstat(), os.fstat(fd))):
-            raise SkillError(_CONFLICT)
-        # 目标路径若被另一位写入者占用，link 会失败，不会覆盖它。
-        os.link(pending, "SKILL.md", dst_dir_fd=fd, follow_symlinks=False)
-    except BaseException:
-        try:
-            os.link(previous, "SKILL.md", dst_dir_fd=fd, follow_symlinks=False)
-        except OSError:
-            raise SkillError(f"无法还原入口，已保留 skills/{previous.parent.name}/previous，请人工核对。") from None
-        previous.unlink()
-        raise
-    # 释放暂存硬链接后，按原目录句柄回读内容，并确认用户当前看到的仍是同一入口。
-    pending.unlink()
-    try:
-        actual, entry = _read(fd, "SKILL.md", FILE_LIMIT)
-        if (actual != content or not os.path.samestat(entry, staged)
-                or not os.path.samestat((folder / "SKILL.md").lstat(), staged)
-                or not os.path.samestat(folder.lstat(), os.fstat(fd))):
-            raise SkillError(_CONFLICT)
+        displaced, old = _read(None, previous, FILE_LIMIT)
+        _verify_entry(folder, fd, staged, content)
+        replaced = not os.path.samestat(old, original)
+        if replaced:
+            # 检查后、交换前有其他编辑器替换了入口。仅在当前仍是刚写入的版本时交换回来。
+            _exchange(fd, previous)
+            _verify_entry(folder, fd, old, displaced)
+            returned, info = _read(None, previous, FILE_LIMIT)
+            if returned != content or not _matches(info, staged):
+                raise SkillError(_CONFLICT)
+        else:
+            # 外部程序可能仍握有旧文件句柄。检测到延迟写入就保留双方内容。
+            after = previous.lstat()
+            if (displaced != raw or not _matches(old, original) or not _matches(after, old)
+                    or after.st_size != old.st_size or after.st_ctime_ns != old.st_ctime_ns):
+                raise SkillError(_CONFLICT)
     except (OSError, SkillError):
-        # 外部刚写入的目录和入口保持原样，不用旧版覆盖它。
         (previous.parent / "proposed").write_bytes(content)
-        raise SkillError(f"保存时目录或入口已变化，已保留 skills/{previous.parent.name}/"
+        raise SkillError(f"保存时目录、入口或权限已变化，已保留 skills/{previous.parent.name}/"
                          " 中的 previous 和 proposed，请人工核对。") from None
-    # 外部程序可能在入口被移走前已打开旧文件，随后才完成写入。
-    after = previous.stat()
-    if after.st_size != info.st_size or after.st_ctime_ns != info.st_ctime_ns:
-        raise SkillError(f"保存时旧入口仍有写入，已保留 skills/{previous.parent.name}/previous，请人工核对。")
     previous.unlink()
+    if replaced:
+        raise SkillError(_CONFLICT)
 
 
 @_safe_io
@@ -127,7 +145,7 @@ def edit_skill(store, skill_id: str, revision: str, body: str) -> dict:
     if not header:
         raise SkillError("技能文件头不完整，请先在本机修复。")
     try:
-        meta = yaml.safe_load(header[1])
+        meta = load_frontmatter(header[1])
         original = raw[header.end():].decode("utf-8")
     except (UnicodeError, ValueError, yaml.YAMLError, RecursionError):
         raise SkillError("技能文件头或编码无效，请先在本机修复。") from None
@@ -144,23 +162,37 @@ def edit_skill(store, skill_id: str, revision: str, body: str) -> dict:
     backup = store._save({skill_id: tree}, "auto")
 
     work = Path(tempfile.mkdtemp(dir=folder.parent, prefix=".editing-"))
-    pending, previous = work / "SKILL.md", work / "previous"
+    previous = work / "previous"
+    staged = None
+    exchanged = False
     try:
-        with pending.open("xb") as output:
+        # 交换前是待保存的文件，交换后原入口将留在同一路径，核验成功才清理。
+        with previous.open("xb") as output:
+            staged = os.fstat(output.fileno())
             os.fchmod(output.fileno(), tree.modes["SKILL.md"])
             output.write(content)
             output.flush()
             os.fsync(output.fileno())
+            staged = os.fstat(output.fileno())
         # 编辑期间外部工具可能更新目录。再次核对整个目录并绑定目标目录句柄。
         fd = os.open(folder, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
         try:
             if _snapshot(folder).revision != revision:
                 raise SkillError(_CONFLICT)
-            _install_entry(folder, fd, pending, previous, tree, content)
+            current, original = _read(fd, "SKILL.md", FILE_LIMIT)
+            if (current != raw or (original.st_mode & 0o777) != tree.modes["SKILL.md"]
+                    or not os.path.samestat(folder.lstat(), os.fstat(fd))):
+                raise SkillError(_CONFLICT)
+            _exchange(fd, previous)
+            exchanged = True
+            _verify_exchange(folder, fd, previous, original, staged, raw, content)
         finally:
             os.close(fd)
     finally:
-        pending.unlink(missing_ok=True)
+        # 只清理尚未安装的本次暂存文件。系统调用返回前后发生异常时也不得删掉换出的原件。
+        if (not exchanged and staged is not None and os.path.lexists(previous)
+                and os.path.samestat(previous.lstat(), staged)):
+            previous.unlink()
         if not os.path.lexists(previous):
             work.rmdir()
     return {"id": skill_id, "backup": backup["id"]}

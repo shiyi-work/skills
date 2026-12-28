@@ -10,6 +10,11 @@ from pathlib import Path
 
 import yaml
 
+if __package__:
+    from .skill_metadata import load_frontmatter
+else:
+    from skill_metadata import load_frontmatter
+
 
 class StateError(Exception):
     """可直接显示的状态提示，不包含配置原文或进程日志。"""
@@ -20,13 +25,16 @@ _HEADER = re.compile(rb"\A(?:\xef\xbb\xbf)?---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", r
 
 
 def _entry_name(path):
-    """名称规则匹配文件头，目录名只用于标识本地条目。"""
+    """名称规则匹配文件头，名称缺省时与 CLI 一样使用技能目录名。"""
     try:
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
             header = _HEADER.match(source.read(256 * 1024))
-        meta = yaml.safe_load(header[1]) if header else None
-        name = meta.get("name") if isinstance(meta, dict) else None
-        return name.strip() if isinstance(name, str) else None
+        if not header:
+            return None
+        name = load_frontmatter(header[1]).get("name")
+        if name is None:
+            return path.parent.name
+        return (name.strip() or path.parent.name) if isinstance(name, str) else None
     except (OSError, ValueError, yaml.YAMLError, RecursionError):
         return None
 

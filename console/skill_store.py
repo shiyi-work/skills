@@ -15,6 +15,11 @@ from pathlib import Path
 
 import yaml
 
+if __package__:
+    from .skill_metadata import load_frontmatter
+else:
+    from skill_metadata import load_frontmatter
+
 
 FILE_LIMIT = 16 * 1024 * 1024
 SKILL_LIMIT = 64 * 1024 * 1024
@@ -135,9 +140,9 @@ def _snapshot(folder):
 def _metadata(skill, tree):
     issues = []
 
-    def mapping(raw, label):
+    def mapping(raw, label, loader=yaml.safe_load):
         try:
-            value = yaml.safe_load(raw)
+            value = loader(raw)
             if isinstance(value, dict):
                 return value
         except (yaml.YAMLError, ValueError, RecursionError):
@@ -150,7 +155,7 @@ def _metadata(skill, tree):
 
     text = tree.data['SKILL.md'].decode('utf-8-sig', 'replace').replace('\r\n', '\n')
     match = re.match(r'\A---\n(.*?)\n---(?:\n|$)', text, re.S)
-    meta = mapping(match[1] if match else '', "SKILL.md 文件头")
+    meta = mapping(match[1] if match else '', "SKILL.md 文件头", load_frontmatter)
     # 保留 Markdown 代码块的缩进及行尾空格，与编辑入口的换行规范一致。
     body = (text[match.end():] if match else text).strip('\n')
     if meta.get('name') != skill:

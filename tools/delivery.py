@@ -267,7 +267,7 @@ def publish(repo, spec, files, commit, oid, latest, author):
     ref = tag_ref(version)
     verify_files(version, commit, files)
 
-    def step():
+    def prepare():
         require(repo.ref(ref) == oid, f"{version} 标签发生变化")
         row = repo.release(version)
         if not row:
@@ -290,15 +290,29 @@ def publish(repo, spec, files, commit, oid, latest, author):
             require(draft and draft["draft"] and draft["id"] == row["id"]
                     and metadata(draft) == spec and read_assets(repo, draft) == files
                     and repo.ref(ref) == oid, "发布前复核失败，保留草稿")
-            promote = latest and not spec["prerelease"] and should_promote(repo, version)
-            repo.api(f"/releases/{draft['id']}", "PATCH",
+        return row
+
+    # 创建和上传可按缺失项重试。发布只提交一次，超时或后续回读失败时仅重试读取，
+    # 不根据可能滞后的草稿视图再次 PATCH 或重算 make_latest。
+    row = retry(prepare)
+    promote = False
+    if row["draft"]:
+        promote = latest and not spec["prerelease"] and should_promote(repo, version)
+        try:
+            repo.api(f"/releases/{row['id']}", "PATCH",
                      {"draft": False, "make_latest": "true" if promote else "false"})
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            print("发布响应未确认，将只读核对结果。", file=sys.stderr)
+
+    def verify_published():
         final = repo.release(version)
         require(final and not final["draft"] and final["published_at"] and final["id"] == row["id"]
                 and metadata(final) == spec and read_assets(repo, final) == files
-                and repo.ref(ref) == oid, "发布后回读失败")
+                and repo.ref(ref) == oid, "发布后回读失败，请核对草稿和标签再补跑")
+        if promote:
+            require(repo.latest_version() == version, "最新正式版未指向本次发布，请核对远端状态")
         print(final["html_url"])
-    retry(step)
+    retry(verify_published)
 
 
 def sync_release(source, target, version, expected, author):

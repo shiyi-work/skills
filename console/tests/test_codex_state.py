@@ -93,6 +93,37 @@ class CodexStateTests(unittest.TestCase):
         self.config.write_text('[[skills.config]]\nname = "renamed"\nenabled = false\n')
         self.assertFalse(self.state.status()["demo"])
 
+    def test_name_rules_preserve_scalar_text_with_or_without_quotes(self):
+        for raw, declared in (
+            ("on", "on"), ("off", "off"), ("'on'", "on"), ('"off"', "off"),
+            ("yes", "yes"), ("no", "no"), ("true", "true"), ("false", "false"),
+            ("001", "001"), ('"null"', "null"), ("null", "demo"), ("~", "demo"), ("''", "demo"),
+        ):
+            with self.subTest(raw=raw):
+                self.demo.write_text(f"---\nname: {raw}\ndescription: 示例\n---\n正文")
+                self.assertEqual(codex_state._entry_name(self.demo), declared)
+                disabled = f'[[skills.config]]\nname = "{declared}"\nenabled = false\n'
+                exception = '[[skills.config]]\npath = "skills/demo/SKILL.md"\nenabled = true\n'
+                self.config.write_text(disabled)
+                self.assertFalse(self.state.status()["demo"])
+                self.config.write_text(disabled + exception)
+                self.assertTrue(self.state.status()["demo"])
+
+    def test_missing_name_uses_folder_but_invalid_structures_do_not(self):
+        self.config.write_text('[[skills.config]]\nname = "demo"\nenabled = false\n')
+        self.demo.write_text("---\ndescription: 示例\n---\n正文")
+        self.assertFalse(self.state.status()["demo"])
+        for header in ("name: [demo]", "name: {key: demo}", "- demo", "name: ["):
+            with self.subTest(header=header):
+                self.demo.write_text(f"---\n{header}\n---\n正文")
+                self.assertIsNone(codex_state._entry_name(self.demo))
+
+    def test_scalar_loader_is_local_to_skill_frontmatter(self):
+        self.assertEqual(codex_state.load_frontmatter(b"name: on")["name"], "on")
+        self.assertIs(codex_state.yaml.safe_load("flag: on")["flag"], True)
+        with self.assertRaises(codex_state.yaml.YAMLError):
+            codex_state.load_frontmatter("name: !unknown on")
+
     def test_explicit_enable_does_not_trigger_a_stale_name_block(self):
         self.config.write_text(
             '[[skills.config]]\nname = "demo"\nenabled = false\n'

@@ -86,6 +86,10 @@ def baseline(repo: Path):
             loader = _bundle if os.path.lexists(repo / "RELEASE.json") else _git
             tag = loader(repo, dest)
             location = dest / "skills"
+            # Git 发行目录统一为 0755。ZIP 复制和 tar 解压都会受进程 umask
+            # 影响，显式核定各层目录，避免同一版本生成不同的权限差异。
+            for directory, _, _ in os.walk(location):
+                os.chmod(directory, 0o755)
         except (OSError, subprocess.SubprocessError, StopIteration, tarfile.TarError, ValueError, RuntimeError):
             # 校验失败时不回退到工作区，避免恢复来源混淆。
             location, tag = dest / "unavailable", ""

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 with patch.object(sys, "path", [str(Path(__file__).resolve().parents[1]), *sys.path]):
     import distribution
+    from skill_store import _snapshot
 
 
 class DistributionTests(unittest.TestCase):
@@ -53,6 +55,31 @@ class DistributionTests(unittest.TestCase):
                 else:
                     self.assertEqual(version, "")
                     self.assertFalse(root.exists())
+
+    def test_zip_directory_modes_and_revision_ignore_process_umask(self):
+        nested = "skills/demo/scripts/tools/run.sh"
+        script = self.repo / nested
+        script.parent.mkdir(parents=True)
+        script.write_bytes(b"#!/bin/sh\n")
+        data = json.loads(self.manifest.read_text())
+        data["version"] = "v0.6.0"
+        data["files"][nested] = hashlib.sha256(script.read_bytes()).hexdigest()
+        data["modes"] = {"skills/demo/SKILL.md": 0o644, nested: 0o755}
+        self.manifest.write_text(json.dumps(data))
+        revisions = []
+        for mask in (0o077, 0o022):
+            previous = os.umask(mask)
+            try:
+                with self.subTest(umask=mask), distribution.baseline(self.repo) as (root, version):
+                    self.assertEqual(version, "v0.6.0")
+                    for directory in (root, root / "demo", root / "demo/scripts", root / "demo/scripts/tools"):
+                        self.assertEqual(directory.stat().st_mode & 0o777, 0o755)
+                    self.assertEqual((root / "demo/SKILL.md").stat().st_mode & 0o777, 0o644)
+                    self.assertEqual((root / "demo/scripts/tools/run.sh").stat().st_mode & 0o777, 0o755)
+                    revisions.append(_snapshot(root / "demo").revision)
+            finally:
+                os.umask(previous)
+        self.assertEqual(len(set(revisions)), 1)
 
     def test_explicit_beta_bundle_does_not_change_git_baseline_policy(self):
         data = json.loads(self.manifest.read_text())

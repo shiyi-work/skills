@@ -8,8 +8,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 try:
+    from console.skill_editor import edit_skill
     from console.skill_store import SkillError, SkillStore
 except ModuleNotFoundError:
+    from skill_editor import edit_skill
     from skill_store import SkillError, SkillStore
 
 
@@ -30,6 +32,16 @@ class SkillStoreTests(unittest.TestCase):
         path = folder / 'SKILL.md'
         path.write_text(f"---\nname: {name}\ndescription: 完整说明\n---\n# 示例\n正文", encoding='utf-8')
         return path
+
+    def test_unquoted_on_and_off_names_can_be_read_and_edited(self):
+        for name in ("on", "off"):
+            with self.subTest(name=name):
+                entry = self.make_skill(self.local, name)
+                detail = self.store.detail(name)
+                self.assertEqual(detail["issues"], [])
+                edit_skill(self.store, name, detail["revision"], "新的正文")
+                self.assertIn(f"name: {name}\n", entry.read_text())
+                self.assertEqual(self.store.detail(name)["body"], "新的正文")
 
     def test_list_and_detail(self):
         self.make_skill(self.local, '.system')

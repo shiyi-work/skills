@@ -1,6 +1,8 @@
 """在临时目录验证技能创建、正文编辑与失败保护。"""
 
 import os
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,10 +11,11 @@ from unittest.mock import patch
 import yaml
 
 try:
-    from console import skill_store
+    from console import skill_editor, skill_store
     from console.skill_editor import create_skill, edit_skill
     from console.skill_store import SkillError, SkillStore
 except ModuleNotFoundError:
+    import skill_editor
     import skill_store
     from skill_editor import create_skill, edit_skill
     from skill_store import SkillError, SkillStore
@@ -131,7 +134,7 @@ class SkillEditorTests(unittest.TestCase):
     def test_failed_write_has_no_partial_effect(self):
         self.create()
         before = self.store.detail("sample-1")
-        with patch("os.replace", side_effect=OSError("interrupted")), self.assertRaises(SkillError):
+        with patch.object(skill_editor, "_exchange", side_effect=OSError("interrupted")), self.assertRaises(SkillError):
             edit_skill(self.store, "sample-1", before["revision"], "new")
         self.assertEqual(self.store.detail("sample-1"), before)
         self.assertEqual(list(self.root.iterdir()), [self.folder])
@@ -163,54 +166,117 @@ class SkillEditorTests(unittest.TestCase):
         saved = self.store.backups()[0]["id"]
         self.assertEqual(self.store.compare("sample-1", saved)["sourceRevision"], rev)
 
-    def test_install_failure_restores_entry_without_overwriting_intervening_save(self):
+    def test_process_exit_on_both_sides_of_exchange_leaves_valid_entry(self):
+        self.create()
+        child = """
+import os, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import skill_editor
+from skill_store import SkillStore
+home = Path(sys.argv[2])
+store = SkillStore(home, home / "release")
+exchange = skill_editor._exchange
+def terminate(fd, slot):
+    if sys.argv[3] == "after":
+        exchange(fd, slot)
+    os._exit(42)
+skill_editor._exchange = terminate
+skill_editor.edit_skill(store, "sample-1", store.detail("sample-1")["revision"], "new")
+"""
+        for when, expected in (("before", "# 查看"), ("after", "new")):
+            with self.subTest(when=when):
+                result = subprocess.run(
+                    [sys.executable, "-I", "-B", "-c", child, str(Path(skill_editor.__file__).parent),
+                     str(self.home), when],
+                    env={**os.environ, "HOME": str(self.home), "CODEX_HOME": str(self.home)}, timeout=20,
+                )
+                self.assertEqual(result.returncode, 42)
+                reopened = SkillStore(self.home, self.home / "release")
+                self.assertEqual([row["id"] for row in reopened.list_skills()], ["sample-1"])
+                self.assertEqual(reopened.detail("sample-1")["body"], expected)
+        self.entry.write_bytes(self.entry.read_bytes() + b"external edit\n")
+        reopened = SkillStore(self.home, self.home / "release")
+        self.assertTrue(reopened.detail("sample-1")["body"].endswith("external edit"))
+
+    def test_atomic_rollback_restores_intervening_replacement(self):
         self.create()
         rev = self.store.detail("sample-1")["revision"]
         original = self.entry.read_bytes()
-        link = os.link
+        exchange = skill_editor._exchange
+        other = self.root / "other"
+        other.write_bytes(original + b"external edit")
 
-        def interrupt(src, dst, **kwargs):
-            if dst == "SKILL.md" and Path(src).name == "SKILL.md":
-                raise OSError("write failed")
-            return link(src, dst, **kwargs)
+        def intervene(fd, slot):
+            if other.exists():
+                other.replace(self.entry)
+            exchange(fd, slot)
 
-        with patch("os.link", interrupt), self.assertRaises(SkillError):
+        with patch.object(skill_editor, "_exchange", intervene), self.assertRaisesRegex(SkillError, "已被修改"):
             edit_skill(self.store, "sample-1", rev, "console edit")
-        self.assertEqual(self.entry.read_bytes(), original)
+        self.assertEqual(self.entry.read_bytes(), original + b"external edit")
         self.assertEqual(list(self.root.iterdir()), [self.folder])
 
-        def occupy(src, dst, **kwargs):
-            if dst == "SKILL.md" and Path(src).name == "SKILL.md":
-                self.entry.write_bytes(b"external edit")
-            return link(src, dst, **kwargs)
+    def test_failed_atomic_rollback_keeps_intervening_replacement(self):
+        self.create()
+        rev = self.store.detail("sample-1")["revision"]
+        exchange = skill_editor._exchange
+        other = self.root / "other"
+        other.write_bytes(b"external edit")
 
-        with patch("os.link", occupy), self.assertRaisesRegex(SkillError, "previous"):
+        def interrupt(fd, slot):
+            if not other.exists():
+                raise OSError("rollback failed")
+            other.replace(self.entry)
+            exchange(fd, slot)
+
+        with patch.object(skill_editor, "_exchange", interrupt), self.assertRaisesRegex(SkillError, "previous"):
             edit_skill(self.store, "sample-1", rev, "console edit")
-        self.assertEqual(self.entry.read_bytes(), b"external edit")
-        self.assertEqual([p.read_bytes() for p in self.root.glob(".editing-*/previous")], [original])
+        self.assertTrue(self.entry.read_bytes().endswith(b"console edit\n"))
+        recovered, = self.root.glob(".editing-*/previous")
+        self.assertEqual(recovered.read_bytes(), b"external edit")
+        self.assertEqual((recovered.parent / "proposed").read_bytes(), self.entry.read_bytes())
 
-    def test_missing_hardlink_support_does_not_move_entry(self):
+    def test_newer_write_during_rollback_also_survives(self):
+        self.create()
+        rev = self.store.detail("sample-1")["revision"]
+        exchange = skill_editor._exchange
+        replacements = iter((b"first external edit", b"second external edit"))
+
+        def intervene(fd, slot):
+            other = self.root / "external.tmp"
+            other.write_bytes(next(replacements))
+            other.replace(self.entry)
+            exchange(fd, slot)
+
+        with patch.object(skill_editor, "_exchange", intervene), self.assertRaisesRegex(SkillError, "previous"):
+            edit_skill(self.store, "sample-1", rev, "console edit")
+        self.assertEqual(self.entry.read_bytes(), b"first external edit")
+        recovered, = self.root.glob(".editing-*/previous")
+        self.assertEqual(recovered.read_bytes(), b"second external edit")
+        self.assertTrue((recovered.parent / "proposed").read_bytes().endswith(b"console edit\n"))
+
+    def test_missing_exchange_support_does_not_move_entry(self):
         self.create()
         before = self.store.detail("sample-1")
-        with patch("os.link", side_effect=OSError("unsupported")), self.assertRaises(SkillError):
+        with patch("ctypes.CDLL", return_value=object()), self.assertRaisesRegex(SkillError, "不支持原子交换"):
             edit_skill(self.store, "sample-1", before["revision"], "new")
         self.assertEqual(self.store.detail("sample-1"), before)
         self.assertEqual(list(self.root.iterdir()), [self.folder])
 
     def test_installed_entry_is_verified_against_the_visible_directory(self):
-        link = os.link
-        for change in ("directory", "replace", "in-place"):
+        exchange = skill_editor._exchange
+        for change in ("directory", "replace", "in-place", "chmod"):
             with self.subTest(change=change):
                 self.create()
+                self.entry.chmod(0o644)
                 original = self.entry.read_bytes()
                 rev = self.store.detail("sample-1")["revision"]
                 recovery = []
 
-                def replace_during_install(src, dst, **kwargs):
-                    link(src, dst, **kwargs)
-                    if dst != "SKILL.md":
-                        return
-                    recovery.append(Path(src).parent)
+                def replace_during_install(fd, slot):
+                    exchange(fd, slot)
+                    recovery.append(slot.parent)
                     if change == "directory":
                         self.folder.rename(self.root / "relocated")
                         self.folder.mkdir()
@@ -218,29 +284,32 @@ class SkillEditorTests(unittest.TestCase):
                         replacement = self.folder / "alternate"
                         replacement.write_bytes(self.entry.read_bytes())
                         replacement.replace(self.entry)
+                    elif change == "chmod":
+                        self.entry.chmod(0o600)
                     else:
                         self.entry.write_bytes(b"external edit")
 
-                with patch("os.link", replace_during_install), self.assertRaisesRegex(SkillError, "已变化"):
+                with patch.object(skill_editor, "_exchange", replace_during_install), self.assertRaisesRegex(SkillError, "已变化"):
                     edit_skill(self.store, "sample-1", rev, "console edit")
                 self.assertEqual((recovery[0] / "previous").read_bytes(), original)
                 self.assertTrue((recovery[0] / "proposed").read_bytes().endswith(b"console edit\n"))
-                if change != "replace":
+                if change == "chmod":
+                    self.assertEqual(self.entry.stat().st_mode & 0o777, 0o600)
+                elif change != "replace":
                     self.assertEqual(self.entry.read_bytes(), b"external edit")
                 self.folder.rename(self.root / change)
 
     def test_late_write_to_open_descriptor_keeps_both_versions(self):
         self.create()
         rev = self.store.detail("sample-1")["revision"]
-        link = os.link
+        exchange = skill_editor._exchange
 
-        def late_write(src, dst, **kwargs):
-            link(src, dst, **kwargs)
-            if dst == "SKILL.md":
-                external.write(b"another edit\n")
-                external.flush()
+        def late_write(fd, slot):
+            exchange(fd, slot)
+            external.write(b"another edit\n")
+            external.flush()
 
-        with self.entry.open("ab") as external, patch("os.link", late_write):
+        with self.entry.open("ab") as external, patch.object(skill_editor, "_exchange", late_write):
             with self.assertRaisesRegex(SkillError, "previous"):
                 edit_skill(self.store, "sample-1", rev, "console edit")
         self.assertTrue(self.entry.read_bytes().endswith(b"console edit\n"))
