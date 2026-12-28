@@ -256,6 +256,36 @@ skill_editor.edit_skill(store, "sample-1", store.detail("sample-1")["revision"],
         self.assertEqual(recovered.read_bytes(), b"second external edit")
         self.assertTrue((recovered.parent / "proposed").read_bytes().endswith(b"console edit\n"))
 
+    def test_chmod_just_before_rollback_preserves_changed_permissions(self):
+        self.create()
+        self.entry.chmod(0o644)
+        rev = self.store.detail("sample-1")["revision"]
+        exchange = skill_editor._exchange
+        staged = []
+
+        def intervene(fd, slot):
+            if not staged:
+                # 替换原入口，触发第二次交换。暂存文件随后会成为当前入口。
+                staged.append(slot.stat())
+                other = self.root / "external.tmp"
+                other.write_bytes(b"external edit")
+                other.replace(self.entry)
+            else:
+                # 第一次回读已通过，回滚前只改权限，保留原 inode 和字节。
+                self.assertTrue(os.path.samestat(self.entry.stat(), staged[0]))
+                self.assertEqual(self.entry.stat().st_mode & 0o777, 0o644)
+                self.entry.chmod(0o600)
+            exchange(fd, slot)
+
+        with patch.object(skill_editor, "_exchange", intervene), self.assertRaisesRegex(SkillError, "previous"):
+            edit_skill(self.store, "sample-1", rev, "console edit")
+        self.assertEqual(self.entry.read_bytes(), b"external edit")
+        recovered, = self.root.glob(".editing-*/previous")
+        self.assertTrue(os.path.samestat(recovered.stat(), staged[0]))
+        self.assertEqual(recovered.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(recovered.read_bytes().endswith(b"console edit\n"))
+        self.assertEqual((recovered.parent / "proposed").read_bytes(), recovered.read_bytes())
+
     def test_missing_exchange_support_does_not_move_entry(self):
         self.create()
         before = self.store.detail("sample-1")

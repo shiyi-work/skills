@@ -93,7 +93,9 @@ class CodexState:
                     raise ValueError
                 rule = (index, item["enabled"])
                 if "path" in item and "name" not in item:
-                    path = self.home / Path(item["path"]).expanduser()
+                    # 与 App Server 一致，~ 指向用户 HOME，仅普通相对路径基于 CODEX_HOME。
+                    configured = Path(item["path"]).expanduser()
+                    path = configured if configured.is_absolute() else self.home / configured
                     key = _file_key(Path(os.path.normpath(path)))
                     if key is not None:
                         paths[key] = rule

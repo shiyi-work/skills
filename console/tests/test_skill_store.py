@@ -139,6 +139,26 @@ class SkillStoreTests(unittest.TestCase):
                     self.store.restore('alpha', backup, diff['revision'], diff['sourceRevision'])
                 self.assertEqual(self.entry.stat().st_mode & 0o777, 0o644)
 
+    def test_duplicate_file_and_tree_checksums_are_rejected_even_if_last_line_matches(self):
+        backup = self.store.backup(['alpha'])['id']
+        self.entry.write_text(self.entry.read_text() + '本地编辑')
+        diff = self.store.compare('alpha', backup)
+        self.assertNotEqual(diff['revision'], diff['sourceRevision'])
+        for name in ('SHA256SUMS', 'TREE-SHA256SUMS'):
+            manifest = self.home / 'backups' / backup / name
+            original = manifest.read_bytes()
+            digest, label = original.split(b'  ', 1)
+            for duplicate in (digest, b'0' * 64):
+                with self.subTest(name=name, conflicting=duplicate != digest):
+                    # 正确行排在最后，防止仅保留末项的字典解析误通过。
+                    manifest.write_bytes(duplicate + b'  ' + label + original)
+                    self.assertEqual(self.store.backups(), [])
+                    with self.assertRaisesRegex(SkillError, '备份校验'):
+                        self.store.restore('alpha', backup, diff['revision'], diff['sourceRevision'])
+                    self.assertEqual(self.store.detail('alpha')['revision'], diff['revision'])
+                    manifest.write_bytes(original)
+                    self.assertEqual([row['id'] for row in self.store.backups()], [backup])
+
     def test_permission_change_after_preview_stops_restore(self):
         self.entry.chmod(0o600)
         self.entry.write_text(self.entry.read_text() + '修改')

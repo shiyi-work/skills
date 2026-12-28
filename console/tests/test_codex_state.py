@@ -76,15 +76,27 @@ class CodexStateTests(unittest.TestCase):
                 self.assertEqual(self.config.read_text(), data)
 
     def test_home_expansion_uses_user_home_and_relative_paths_use_codex_home(self):
-        with patch.dict(os.environ, {"HOME": str(self.home.parent)}):
+        # 两个目录都存在同名入口，防止把一个不存在的路径误当作路径匹配成功。
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            codex_home = home / "codex-home"
+            for base in (home, codex_home):
+                entry = base / "skills/demo/SKILL.md"
+                entry.parent.mkdir(parents=True)
+                entry.write_bytes(self.demo.read_bytes())
+            state = codex_state.CodexState(codex_home)
             for path, expected in (
-                (f"~/{self.home.name}/skills/demo/SKILL.md", False),
+                ("~/codex-home/skills/demo/SKILL.md", False),
                 ("~/skills/demo/SKILL.md", True),
+                ("skills/demo/SKILL.md", False),
+                ("./skills/demo/SKILL.md", False),
                 ("skills/demo/../demo/SKILL.md", False),
+                (str(home / "skills/demo/SKILL.md"), True),
+                (str(codex_home / "skills/demo/SKILL.md"), False),
             ):
-                with self.subTest(path=path):
-                    self.config.write_text(f'[[skills.config]]\npath = "{path}"\nenabled = false\n')
-                    self.assertIs(self.state.status()["demo"], expected)
+                with self.subTest(path=path), patch.dict(os.environ, HOME=str(home), CODEX_HOME=str(codex_home)):
+                    state.config.write_text(f'[[skills.config]]\npath = "{path}"\nenabled = false\n')
+                    self.assertIs(state.status()["demo"], expected)
 
     def test_name_rule_compares_the_declared_name_not_the_folder(self):
         self.demo.write_text("---\nname: renamed\ndescription: 示例\n---\n正文")

@@ -326,6 +326,8 @@ def sync_release(source, target, version, expected, author):
     files = read_assets(source, row)
     verify_files(version, commit, files)
     require(source.ref(ref) == oid, "组织标签发生变化")
+    # 附件下载可能耗时。写标签前从目标重新获取 main，确保标签对应提交仍在其历史上。
+    require(ancestor(commit, target.fetch(MAIN)), "个人 main 尚未包含发布提交，停止同步标签")
     ensure_tag(target, ref, oid)
     latest = not row["prerelease"] and source.latest_version() == version
     publish(target, metadata(row), files, commit, oid, latest, author)

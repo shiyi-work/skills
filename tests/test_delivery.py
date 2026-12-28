@@ -432,6 +432,9 @@ class LocalSyncTests(unittest.TestCase):
         self.source.latest = self.target.latest = "v1.2.4"
         files = artifacts(self.head)
         self.source.seed(SPEC, files)
+        self.assertEqual(self.target.ref(delivery.MAIN), self.base)
+        self.assertFalse(delivery.ancestor(self.head, self.base))
+        self.assertIsNone(self.target.ref(TAG))
         delivery.sync_release(self.source, self.target, VERSION, self.head, AUTHOR)
         self.assertEqual(self.target.ref(delivery.MAIN), newer)
         self.assertEqual(self.target.ref(TAG), self.oid)
@@ -441,6 +444,16 @@ class LocalSyncTests(unittest.TestCase):
         self.assertEqual(self.target.latest, "v1.2.4")
         self.target.writes.clear()
         delivery.sync_release(self.source, self.target, VERSION, self.head, AUTHOR)
+        self.assertFalse(self.target.writes)
+
+    def test_target_main_is_rechecked_after_downloading_before_creating_tag(self):
+        self.source.seed(SPEC, artifacts(self.head))
+        # 第一次读取时个人 main 落后，快进成功。模拟下载期间目标端退回了旧提交。
+        with patch.object(self.target, "fetch", side_effect=[self.base, self.base]) as fetch, \
+                self.assertRaisesRegex(ValueError, "个人 main 尚未包含"):
+            delivery.sync_release(self.source, self.target, VERSION, self.head, AUTHOR)
+        self.assertEqual(fetch.call_args_list, [call(delivery.MAIN), call(delivery.MAIN)])
+        self.assertIsNone(self.target.ref(TAG))
         self.assertFalse(self.target.writes)
 
     def test_beta_mirror_preserves_prerelease_without_promoting_it(self):
