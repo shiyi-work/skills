@@ -8,9 +8,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 try:
+    from console import skill_store
     from console.skill_editor import edit_skill
     from console.skill_store import SkillError, SkillStore
 except ModuleNotFoundError:
+    import skill_store
     from skill_editor import edit_skill
     from skill_store import SkillError, SkillStore
 
@@ -119,6 +121,35 @@ class SkillStoreTests(unittest.TestCase):
         self.store.restore('alpha', res['backup'], undo['revision'], undo['sourceRevision'])
         self.assertEqual(empty.stat().st_mode & 0o777, 0o710)
         self.assertEqual(folder.stat().st_mode & 0o777, 0o750)
+
+    def test_read_only_root_and_nested_directory_round_trip_through_backups(self):
+        folder = self.entry.parent
+        docs = folder / 'docs'
+        docs.mkdir()
+        (docs / 'guide.md').write_text('只读附件')
+        docs.chmod(0o555)
+        folder.chmod(0o555)
+        saved = self.store.backup(['alpha'])['id']
+        original = self.entry.read_bytes()
+        folder.chmod(0o755)
+        self.entry.write_bytes(original + b' writable')
+
+        def restore(source, old_mode, new_mode, old_content, new_content):
+            diff = self.store.compare('alpha', source)
+            result = self.store.restore('alpha', source, diff['revision'], diff['sourceRevision'])
+            auto = self.home / 'backups' / result['backup'] / 'original' / 'alpha'
+            for path, mode, content in ((folder, new_mode, new_content), (auto, old_mode, old_content)):
+                self.assertEqual(path.stat().st_mode & 0o777, mode)
+                self.assertEqual((path / 'SKILL.md').read_bytes(), content)
+                self.assertEqual((path / 'docs').stat().st_mode & 0o777, 0o555)
+                self.assertEqual((path / 'docs/guide.md').read_text(), '只读附件')
+            self.assertEqual(self.store.compare('alpha', source)['files'], [])
+            self.assertEqual(self.store.compare('alpha', result['backup'])['sourceRevision'], diff['revision'])
+            self.assertEqual(list(self.home.rglob('.skill-restore-*')), [])
+            return result['backup']
+
+        undo = restore(saved, 0o755, 0o555, original + b' writable', original)
+        restore(undo, 0o555, 0o755, original, original + b' writable')
 
     def test_metadata_changes_in_backup_invalidate_it(self):
         self.entry.chmod(0o644)
@@ -240,30 +271,24 @@ class SkillStoreTests(unittest.TestCase):
     def test_failed_install_restores_previous_directory(self):
         self.entry.write_text(self.entry.read_text() + '修改')
         diff = self.store.compare('alpha')
-        rename = Path.rename
-
-        def interrupt(path, target):
-            if path.name == 'new':
-                raise OSError("simulated")
-            return rename(path, target)
-
-        with patch.object(Path, 'rename', interrupt), self.assertRaises(SkillError):
+        with patch.object(skill_store, '_exchange_paths', side_effect=OSError), self.assertRaises(SkillError):
             self.store.restore('alpha', 'release', diff['revision'], diff['sourceRevision'])
         self.assertTrue(self.entry.read_text().endswith('修改'))
         self.assertEqual(self.store.backups()[0]['kind'], 'auto')
+        self.assertEqual(list(self.local.glob('.skill-restore-*')), [])
 
     def test_late_write_to_old_directory_rolls_back_with_edit_intact(self):
         self.entry.write_text(self.entry.read_text() + '修改')
         diff = self.store.compare('alpha')
-        rename = Path.rename
+        exchange = skill_store._exchange_paths
 
-        def append_before_install(path, target):
-            if path.name == 'new':
+        def append_after_install(fd, name, slot):
+            exchange(fd, name, slot)
+            if not os.path.samestat(self.entry.stat(), os.fstat(external.fileno())):
                 external.write(b'late write')
                 external.flush()
-            return rename(path, target)
 
-        with self.entry.open('ab') as external, patch.object(Path, 'rename', append_before_install):
+        with self.entry.open('ab') as external, patch.object(skill_store, '_exchange_paths', append_after_install):
             with self.assertRaisesRegex(SkillError, '旧目录仍有写入'):
                 self.store.restore('alpha', 'release', diff['revision'], diff['sourceRevision'])
             self.assertTrue(os.path.samestat(self.entry.stat(), os.fstat(external.fileno())))
@@ -273,21 +298,53 @@ class SkillStoreTests(unittest.TestCase):
     def test_unfinished_rollback_keeps_old_and_interrupted_directories(self):
         self.entry.write_text(self.entry.read_text() + '修改')
         diff = self.store.compare('alpha')
-        rename = Path.rename
+        exchange = skill_store._exchange_paths
 
-        def fail_rollback(path, target):
-            if path.name == 'previous':
+        def fail_rollback(fd, name, slot):
+            if self.entry.read_text() == 'concurrent edit':
                 raise OSError('rollback failed')
-            result = rename(path, target)
-            if path.name == 'new':
-                self.entry.write_text('concurrent edit')
-            return result
+            exchange(fd, name, slot)
+            self.entry.write_text('concurrent edit')
 
-        with patch.object(Path, 'rename', fail_rollback), self.assertRaisesRegex(SkillError, '回滚未完成'):
+        with patch.object(skill_store, '_exchange_paths', fail_rollback), self.assertRaisesRegex(SkillError, '回滚未完成'):
             self.store.restore('alpha', 'release', diff['revision'], diff['sourceRevision'])
-        work, = self.home.glob('.skill-restore-*')
-        self.assertTrue((work / 'previous/SKILL.md').read_text().endswith('修改'))
-        self.assertEqual((work / 'interrupted/SKILL.md').read_text(), 'concurrent edit')
+        work, = self.local.glob('.skill-restore-*')
+        self.assertTrue((work / 'SKILL.md').read_text().endswith('修改'))
+        self.assertEqual(self.entry.read_text(), 'concurrent edit')
+
+    def test_rollback_keeps_edits_to_new_directory(self):
+        self.entry.write_text(self.entry.read_text() + '修改')
+        diff = self.store.compare('alpha')
+        exchange = skill_store._exchange_paths
+
+        def edit_after_install(fd, name, slot):
+            exchange(fd, name, slot)
+            if not self.entry.read_text().endswith('修改'):
+                self.entry.write_text('concurrent edit')
+
+        with patch.object(skill_store, '_exchange_paths', edit_after_install), self.assertRaisesRegex(SkillError, '校验失败'):
+            self.store.restore('alpha', 'release', diff['revision'], diff['sourceRevision'])
+        work, = self.local.glob('.skill-restore-*')
+        self.assertEqual((work / 'SKILL.md').read_text(), 'concurrent edit')
+        self.assertTrue(self.entry.read_text().endswith('修改'))
+        self.assertEqual([row['id'] for row in self.store.list_skills()], ['alpha'])
+
+    def test_rollback_does_not_displace_external_directory(self):
+        self.entry.write_text(self.entry.read_text() + '修改')
+        diff = self.store.compare('alpha')
+        exchange = skill_store._exchange_paths
+        moved = self.local / 'moved'
+
+        def replace_after_install(fd, name, slot):
+            exchange(fd, name, slot)
+            self.entry.parent.rename(moved)
+            self.make_skill(self.local, 'alpha')
+
+        with patch.object(skill_store, '_exchange_paths', replace_after_install), self.assertRaisesRegex(SkillError, '回滚未完成'):
+            self.store.restore('alpha', 'release', diff['revision'], diff['sourceRevision'])
+        work, = self.local.glob('.skill-restore-*')
+        self.assertTrue((work / 'SKILL.md').read_text().endswith('修改'))
+        self.assertEqual(self.entry.read_bytes(), (moved / 'SKILL.md').read_bytes())
 
 
 if __name__ == '__main__':

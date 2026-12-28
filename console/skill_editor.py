@@ -1,10 +1,7 @@
 """在用户技能目录新建技能或按版本编辑 Markdown 正文。"""
 
-import ctypes
-import errno
 import os
 import re
-import sys
 import tempfile
 from pathlib import Path
 
@@ -12,10 +9,10 @@ import yaml
 
 if __package__:
     from .skill_metadata import load_frontmatter
-    from .skill_store import FILE_LIMIT, SkillError, _name, _read, _safe_io, _snapshot
+    from .skill_store import FILE_LIMIT, SkillError, _exchange_paths, _name, _read, _safe_io, _snapshot
 else:
     from skill_metadata import load_frontmatter
-    from skill_store import FILE_LIMIT, SkillError, _name, _read, _safe_io, _snapshot
+    from skill_store import FILE_LIMIT, SkillError, _exchange_paths, _name, _read, _safe_io, _snapshot
 
 
 _ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*")
@@ -77,21 +74,7 @@ def create_skill(store, skill_id: str, title: str, description: str, body: str) 
 
 
 def _exchange(fd, slot):
-    """一次系统调用交换两个已存在的入口，进程中断也不会留下缺失的 SKILL.md。"""
-    unsupported = "当前系统或文件系统不支持原子交换，无法保存技能。"
-    symbol = {"darwin": "renameatx_np", "linux": "renameat2"}.get(sys.platform)
-    swap = getattr(ctypes.CDLL(None, use_errno=True), symbol, None) if symbol else None
-    if swap is None:
-        raise SkillError(unsupported)
-    swap.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-    swap.restype = ctypes.c_int
-    # Darwin 的 RENAME_SWAP 与 Linux 的 RENAME_EXCHANGE 均为 0x02。
-    # slot 是控制台创建的绝对路径，只有相对的 SKILL.md 依赖技能目录句柄。
-    if swap(fd, b"SKILL.md", fd, os.fsencode(slot), 0x02) != 0:
-        error = ctypes.get_errno()
-        if error in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EXDEV):
-            raise SkillError(unsupported)
-        raise OSError(error, os.strerror(error))
+    _exchange_paths(fd, "SKILL.md", slot)
 
 
 def _matches(actual, expected):

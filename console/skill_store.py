@@ -1,12 +1,15 @@
 """读取本地技能和发行目录，保存可校验、可逐项恢复的目录快照。"""
 
+import ctypes
 import difflib
+import errno
 import hashlib
 import os
 import re
 import secrets
 import shutil
 import stat
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -37,6 +40,46 @@ def _safe_io(method):
         except OSError:
             raise SkillError("无法读写技能目录，请确认目录仍存在、权限和磁盘空间正常。") from None
     return checked
+
+
+def _exchange_paths(fd, name, slot):
+    """一次系统调用交换两个已存在的文件或目录，进程中断也不会留下缺失的入口。"""
+    unsupported = "当前系统或文件系统不支持原子交换，无法保存或恢复技能。"
+    symbol = {"darwin": "renameatx_np", "linux": "renameat2"}.get(sys.platform)
+    swap = getattr(ctypes.CDLL(None, use_errno=True), symbol, None) if symbol else None
+    if swap is None:
+        raise SkillError(unsupported)
+    swap.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    swap.restype = ctypes.c_int
+    # Darwin 的 RENAME_SWAP 与 Linux 的 RENAME_EXCHANGE 均为 0x02。
+    if swap(fd, os.fsencode(name), fd, os.fsencode(slot), 0x02) != 0:
+        error = ctypes.get_errno()
+        if error in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EXDEV):
+            raise SkillError(unsupported)
+        raise OSError(error, os.strerror(error))
+
+
+def _remove_staging(folder, expected):
+    if not os.path.samestat(folder.lstat(), expected):
+        raise SkillError(f"暂存目录已被替换，已保留 skills/{folder.name}，请人工核对。")
+    # 仅放开即将删除的目录的所有者写权限，包含只读子目录。不要跟随链接。
+    for _, _, _, fd in os.fwalk(folder, follow_symlinks=False):
+        mode = os.fstat(fd).st_mode
+        if not mode & stat.S_IWUSR:
+            os.fchmod(fd, mode | stat.S_IWUSR)
+    shutil.rmtree(folder)
+
+
+def _rollback_restore(fd, local, slot, staged, previous):
+    # 只有两边仍是本次交换的目录才回滚。回滚前后的并发写入都留在两个入口之一。
+    try:
+        if os.path.samestat(local.lstat(), staged) and os.path.samestat(slot.lstat(), previous):
+            _exchange_paths(fd, local.name, slot.name)
+            if os.path.samestat(local.lstat(), previous) and os.path.samestat(slot.lstat(), staged):
+                return
+    except (OSError, SkillError):
+        pass
+    raise SkillError(f"恢复回滚未完成，已保留 skills/{slot.name} 和自动备份，请人工核对。") from None
 
 
 def _name(value):
@@ -92,8 +135,7 @@ class _Tree:
         if len(content) > FILE_LIMIT or total > SKILL_LIMIT:
             raise SkillError("保存后单个文件将超过 16 MiB 或技能目录将超过 64 MiB。")
 
-    def write(self, folder):
-        folder.mkdir(mode=0o700)
+    def write_into(self, folder):
         directories = sorted(p for p in self.modes if p.endswith('/'))
         for path in directories:
             if path != './':
@@ -303,7 +345,9 @@ class SkillStore:
             folder = Path(tmp)
             (folder / 'original').mkdir(mode=0o700)
             for name, tree in trees.items():
-                tree.write(folder / 'original' / name)
+                destination = folder / 'original' / name
+                destination.mkdir(mode=0o700)
+                tree.write_into(destination)
             checks = sorted(_manifest(trees).items())
             (folder / 'SHA256SUMS').write_text(''.join(f'{digest}  {path}\n' for path, digest in checks))
             (folder / 'TREE-SHA256SUMS').write_bytes(_tree_checks(trees))
@@ -350,6 +394,7 @@ class SkillStore:
     @_safe_io
     def restore(self, id, source, revision, source_revision):
         local = self._local / _name(id)
+        previous = local.lstat()
         current = _snapshot(local)
         target = self._source(id, source)
         if current.revision != revision or target.revision != source_revision:
@@ -357,45 +402,39 @@ class SkillStore:
         if revision == source_revision:
             raise SkillError("内容相同，无需恢复。")
         backup = self._save({id: current}, 'auto')
-        work = Path(tempfile.mkdtemp(dir=self.home, prefix='.skill-restore-'))
-        old = work / 'previous'
-        complete = False
-        installed = False
+        # 同一父目录内交换，Linux 上只读根目录也无需改写 ..。
+        slot = Path(tempfile.mkdtemp(dir=local.parent, prefix='.skill-restore-'))
+        staged = slot.lstat()
+        discard = staged
         try:
-            target.write(work / 'new')
-            staged = (work / 'new').lstat()
-            if (_snapshot(work / 'new').revision != source_revision
+            target.write_into(slot)
+            if (_snapshot(slot).revision != source_revision
                     or _snapshot(local).revision != revision
-                    or self._source(id, source).revision != source_revision):
+                    or self._source(id, source).revision != source_revision
+                    or not os.path.samestat(local.lstat(), previous)
+                    or not os.path.samestat(slot.lstat(), staged)):
                 raise SkillError("文件在恢复期间发生变化，请重新对比。")
-            local.rename(old)
+            fd = os.open(local.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                if _snapshot(old).revision != revision:
-                    raise SkillError("目录在恢复期间发生变化，请重新对比。")
-                if os.path.lexists(local):
-                    raise SkillError("安装位置出现新目录，已保留现场和自动备份。")
-                (work / 'new').rename(local)
-                installed = True
-                if _snapshot(local).revision != source_revision:
-                    raise SkillError("恢复后校验失败。")
-                # 已打开的旧文件即使移走了目录也能被写入，清理前再核验一次。
-                if _snapshot(old).revision != revision:
-                    raise SkillError("恢复期间旧目录仍有写入，请重新对比。")
-                if not os.path.samestat(local.lstat(), staged):
-                    raise SkillError("安装目录已被替换。")
-                complete = True
-            except Exception:
+                _exchange_paths(fd, id, slot.name)
+                discard = None
                 try:
-                    if installed and os.path.lexists(local) and os.path.samestat(local.lstat(), staged):
-                        local.rename(work / 'interrupted')
-                    if os.path.lexists(local):
-                        raise FileExistsError
-                    old.rename(local)
-                except OSError:
-                    raise SkillError(f"恢复回滚未完成，已保留 {work.name} 和自动备份，请人工核对。") from None
-                raise
+                    if _snapshot(local).revision != source_revision:
+                        raise SkillError("恢复后校验失败。")
+                    # 已打开的旧文件即使移走了目录也能被写入，清理前再核验一次。
+                    if (_snapshot(slot).revision != revision
+                            or not os.path.samestat(slot.lstat(), previous)):
+                        raise SkillError("恢复期间旧目录仍有写入或被替换，请重新对比。")
+                    if not os.path.samestat(local.lstat(), staged):
+                        raise SkillError("安装目录已被替换。")
+                    discard = previous
+                except Exception:
+                    _rollback_restore(fd, local, slot, staged, previous)
+                    raise
+            finally:
+                os.close(fd)
         finally:
-            # 回滚未完成或出现并发写入时保留现场及自动备份。
-            if complete or not (os.path.lexists(old) or os.path.lexists(work / 'interrupted')):
-                shutil.rmtree(work, ignore_errors=True)
+            # 一旦交换后发生冲突，保留两边的内容和自动备份。
+            if discard is not None:
+                _remove_staging(slot, discard)
         return {'id': id, 'backup': backup['id']}

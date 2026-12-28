@@ -136,6 +136,18 @@ class CodexStateTests(unittest.TestCase):
         with self.assertRaises(codex_state.yaml.YAMLError):
             codex_state.load_frontmatter("name: !unknown on")
 
+    def test_header_larger_than_editor_body_limit_obeys_name_and_path_order(self):
+        padding = "#" + "a" * (256 * 1024)
+        self.demo.write_text(f"---\nname: demo\n{padding}\ndescription: 示例\n---\n正文")
+        disabled = '[[skills.config]]\nname = "demo"\nenabled = false\n'
+        exception = '[[skills.config]]\npath = "skills/demo/SKILL.md"\nenabled = true\n'
+        for rules, expected in ((disabled, False), (disabled + exception, True), (exception + disabled, False)):
+            with self.subTest(expected=expected):
+                self.config.write_text(rules)
+                self.assertIs(self.state.status()["demo"], expected)
+        with patch.object(codex_state, "FILE_LIMIT", self.demo.stat().st_size - 1):
+            self.assertIsNone(codex_state._entry_name(self.demo))
+
     def test_explicit_enable_does_not_trigger_a_stale_name_block(self):
         self.config.write_text(
             '[[skills.config]]\nname = "demo"\nenabled = false\n'

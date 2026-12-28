@@ -12,8 +12,10 @@ import yaml
 
 if __package__:
     from .skill_metadata import load_frontmatter
+    from .skill_store import FILE_LIMIT, SkillError, _read
 else:
     from skill_metadata import load_frontmatter
+    from skill_store import FILE_LIMIT, SkillError, _read
 
 
 class StateError(Exception):
@@ -27,15 +29,16 @@ _HEADER = re.compile(rb"\A(?:\xef\xbb\xbf)?---\r?\n(.*?)\r?\n---(?:\r?\n|\Z)", r
 def _entry_name(path):
     """名称规则匹配文件头，名称缺省时与 CLI 一样使用技能目录名。"""
     try:
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
-            header = _HEADER.match(source.read(256 * 1024))
+        # 与技能详情共用单文件读取上限。256 KiB 仅约束编辑时提交的正文。
+        content, _ = _read(None, path, FILE_LIMIT)
+        header = _HEADER.match(content)
         if not header:
             return None
         name = load_frontmatter(header[1]).get("name")
         if name is None:
             return path.parent.name
         return (name.strip() or path.parent.name) if isinstance(name, str) else None
-    except (OSError, ValueError, yaml.YAMLError, RecursionError):
+    except (SkillError, OSError, ValueError, yaml.YAMLError, RecursionError):
         return None
 
 
