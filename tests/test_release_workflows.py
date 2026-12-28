@@ -23,6 +23,22 @@ def workflow(name):
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_release_uses_the_same_input_commit_for_plan_build_publish_and_mirror(self):
+        jobs = workflow("release")["jobs"]
+        steps = jobs["prepare"]["steps"]
+        plan = next(s for s in steps if s.get("id") == "plan")
+        build = next(s for s in steps if "package_release.py" in s.get("run", ""))
+        publish = next(s for s in jobs["publish"]["steps"] if "delivery.py publish" in s.get("run", ""))
+        for step in (plan, build, publish):
+            self.assertEqual(step["env"]["COMMIT"], "${{ inputs.commit }}")
+        self.assertEqual(jobs["mirror"]["with"]["commit"], "${{ inputs.commit }}")
+        commands = build["run"].splitlines()
+        self.assertEqual(commands[:3], [
+            'test "$COMMIT" = "$GITHUB_SHA"',
+            'test "$(git rev-parse HEAD)" = "$COMMIT"',
+            'python -I tools/package_release.py "$COMMIT" "$RUNNER_TEMP/release"',
+        ])
+
     def test_pr_and_release_run_same_checks_without_write_tokens(self):
         pr = workflow("pr-ci")
         release = workflow("release")

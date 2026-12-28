@@ -24,7 +24,7 @@ def git(*args):
 def release_entries(sha):
     """从锁定提交读取发行路径及其 Git 模式和对象，不依赖制品附带的清单。"""
     entries = {}
-    for record in git("ls-tree", "-rz", sha).split(b"\0"):
+    for record in git("ls-tree", "-r", "-z", sha).split(b"\0"):
         if not record:
             continue
         metadata, path = record.decode().split("\t", 1)

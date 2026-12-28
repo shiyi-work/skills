@@ -41,6 +41,7 @@ class PackageReleaseTests(unittest.TestCase):
             "skills/demo/SKILL.md": b"---\nname: demo\ndescription: sample\n---\n",
             "skills/demo/scripts/run.sh": b"#!/bin/sh\nexit 0\n",
             "skills/demo/agents/openai.yaml": b"interface: {}\n",
+            "skills/demo/references/deep/notes.md": b"# Nested reference\n",
         }
         self.runtime = {
             "README.md": self.readme("v1.2.3"),

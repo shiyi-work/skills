@@ -55,8 +55,12 @@ jobs:
         uses: ./.github/actions/check-project
       - name: 从锁定提交构建一次
         if: steps.plan.outputs.build == 'true'
+        env:
+          COMMIT: ${{ inputs.commit }}
         run: |
-          python -I tools/package_release.py "$GITHUB_SHA" "$RUNNER_TEMP/release"
+          test "$COMMIT" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          python -I tools/package_release.py "$COMMIT" "$RUNNER_TEMP/release"
           cd "$RUNNER_TEMP/release"
           sha256sum -c SHA256SUMS
       - id: archive
