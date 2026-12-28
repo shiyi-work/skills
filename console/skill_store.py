@@ -70,16 +70,18 @@ def _remove_staging(folder, expected):
     shutil.rmtree(folder)
 
 
-def _rollback_restore(fd, local, slot, staged, previous):
-    # 只有两边仍是本次交换的目录才回滚。回滚前后的并发写入都留在两个入口之一。
+def _rollback_restore(fd, local, slot, staged, previous, expected_revision):
+    # 新目录校验失败时可能还未读过旧目录。回滚前核对其完整内容及两边目录身份。
     try:
-        if os.path.samestat(local.lstat(), staged) and os.path.samestat(slot.lstat(), previous):
+        if (_snapshot(slot).revision == expected_revision
+                and os.path.samestat(local.lstat(), staged)
+                and os.path.samestat(slot.lstat(), previous)):
             _exchange_paths(fd, local.name, slot.name)
             if os.path.samestat(local.lstat(), previous) and os.path.samestat(slot.lstat(), staged):
                 return
     except (OSError, SkillError):
         pass
-    raise SkillError(f"恢复回滚未完成，已保留 skills/{slot.name} 和自动备份，请人工核对。") from None
+    raise SkillError(f"恢复回滚未完成，请人工核对当前目录、保留的 skills/{slot.name} 和自动备份。") from None
 
 
 def _name(value):
@@ -434,14 +436,14 @@ class SkillStore:
                 try:
                     if _snapshot(local).revision != source_revision:
                         raise SkillError("恢复后校验失败。")
-                    # 已打开的旧文件即使移走了目录也能被写入，清理前再核验一次。
+                    # 已打开的旧文件即使移走了目录也能被写入，交换后再核验一次。
                     if (_snapshot(slot).revision != revision
                             or not os.path.samestat(slot.lstat(), previous)):
                         raise SkillError("恢复期间旧目录仍有写入或被替换，请重新对比。")
                     if not os.path.samestat(local.lstat(), staged):
                         raise SkillError("安装目录已被替换。")
                 except Exception:
-                    _rollback_restore(fd, local, slot, staged, previous)
+                    _rollback_restore(fd, local, slot, staged, previous, revision)
                     raise
             finally:
                 os.close(fd)

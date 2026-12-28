@@ -147,8 +147,48 @@ class Repository:
         return matches[0] if matches else None
 
     def download(self, asset):
-        return retry(lambda: run("gh", "api", f"repos/{self.name}/releases/assets/{asset['id']}",
-                                 "-H", "Accept: application/octet-stream", token=self.read_token))
+        import selectors
+
+        name, size = asset["name"], asset["size"]
+        check_asset_size(name, size)
+        require(type(asset.get("id")) is int and asset["id"] > 0, "附件编号无效")
+        args = ["gh", "api", f"repos/{self.name}/releases/assets/{asset['id']}",
+                "-H", "Accept: application/octet-stream"]
+        env = {k: v for k, v in os.environ.items() if k not in ("GH_TOKEN", "MIRROR_TOKEN")}
+        env["GH_TOKEN"] = self.read_token
+
+        def transfer():
+            # gh 负责认证及重定向。只读取声明体积加一个探测字节，避免
+            # communicate 无界缓存，同时将整个请求限制在同一个超时窗口内。
+            deadline = time.monotonic() + 90
+            data = io.BytesIO()
+            with subprocess.Popen(args, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL, env=env) as process:
+                try:
+                    with selectors.DefaultSelector() as selector:
+                        selector.register(process.stdout, selectors.EVENT_READ)
+                        while True:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0 or not selector.select(remaining):
+                                raise subprocess.TimeoutExpired(args, 90)
+                            chunk = os.read(process.stdout.fileno(), min(65536, size + 1 - data.tell()))
+                            if not chunk:
+                                break
+                            data.write(chunk)
+                            require(data.tell() <= size, f"{name} 下载超过声明大小")
+                    code = process.wait(timeout=max(0, deadline - time.monotonic()))
+                    if code:
+                        raise subprocess.CalledProcessError(code, args)
+                    require(data.tell() == size, f"{name} 下载大小不符")
+                    return data.getvalue()
+                finally:
+                    if process.poll() is None:
+                        process.kill()
+
+        try:
+            return retry(transfer)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            raise ValueError(f"{name} 多次下载失败，停止处理附件") from None
 
     def upload(self, version, file):
         self.writable()
@@ -197,15 +237,29 @@ def ensure_tag(repo, ref, oid):
     retry(create)
 
 
+MAX_ZIP_BYTES = 64 * 1024 * 1024
+MAX_CHECKSUM_BYTES = 4 * 1024
+MAX_EXPANDED_BYTES = 256 * 1024 * 1024
+
+
+def check_asset_size(name, size):
+    limit = MAX_CHECKSUM_BYTES if name == "SHA256SUMS" else MAX_ZIP_BYTES
+    require(type(size) is int and 0 < size <= limit, f"{name} 大小无效或超过上限")
+
+
 def verify_files(version, commit, files, *, new_build=False):
     name = f"skills-{version}.zip"
     require(set(files) == {"SHA256SUMS", name}, "附件清单不一致")
+    for filename, data in files.items():
+        check_asset_size(filename, len(data))
     digest = hashlib.sha256(files[name]).hexdigest()
     require(files["SHA256SUMS"].decode("ascii").split() == [digest, name], "SHA256SUMS 校验失败")
     with zipfile.ZipFile(io.BytesIO(files[name])) as package:
+        members = package.infolist()
+        # testzip 也会展开文件，必须先检查整个目录中的声明体积。
+        require(sum(member.file_size for member in members) <= MAX_EXPANDED_BYTES, "ZIP 展开总大小超过上限")
         require(package.comment == commit.encode() and package.testzip() is None, "ZIP 提交或完整性不符")
         prefix = f"skills-{version}/"
-        members = package.infolist()
         require(len(members) == len(set(package.namelist())), "ZIP 有重复路径")
         hashes, modes = {}, {}
         for member in members:
@@ -236,12 +290,36 @@ def verify_files(version, commit, files, *, new_build=False):
     print(f"{version} {commit} {name} SHA256 {digest}")
 
 
-def read_assets(repo, release):
+def read_build(folder, version):
+    """先核对本次构建的完整附件清单和体积，再按各自的长度读取。"""
+    expected = {"SHA256SUMS", f"skills-{version}.zip"}
+    sizes = {}
+    for path in folder.iterdir():
+        require(path.name in expected, "构建附件清单不一致")
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode), "构建附件必须为普通文件")
+        check_asset_size(path.name, info.st_size)
+        sizes[path.name] = info.st_size
+    require(sizes.keys() == expected, "构建附件清单不一致")
     files = {}
+    for name, size in sizes.items():
+        with (folder / name).open("rb") as source:
+            files[name] = source.read(size + 1)
+        require(len(files[name]) == size, f"{name} 读取时大小发生变化")
+    return files
+
+
+def read_assets(repo, release):
+    assets = {}
+    # 草稿可以只有部分附件，但要在第一次下载前检查全部已列出的附件。
     for asset in release["assets"]:
         name = asset["name"]
         require(name in ("SHA256SUMS", f"skills-{release['tag_name']}.zip")
-                and name not in files and asset["state"] == "uploaded", "附件重名、异常或上传未完成")
+                and name not in assets and asset["state"] == "uploaded", "附件重名、异常或上传未完成")
+        check_asset_size(name, asset.get("size"))
+        assets[name] = asset
+    files = {}
+    for name, asset in assets.items():
         content = repo.download(asset)
         require(len(content) == asset["size"] and
                 asset["digest"] == "sha256:" + hashlib.sha256(content).hexdigest(), f"{name} 摘要不符")
@@ -260,6 +338,19 @@ def should_promote(repo, version):
         return True
     require(VERSION.fullmatch(current) and "-" not in current, "无法判断最新正式版")
     return tuple(map(int, version[1:].split("."))) > tuple(map(int, current[1:].split(".")))
+
+
+def confirm_latest(repo, version):
+    # 发布和附件已经回读成功，仅等待 GitHub 的 latest 视图更新。
+    for attempt in range(3):
+        if attempt:
+            time.sleep(2 ** attempt)
+        try:
+            if repo.latest_version() == version:
+                return
+        except ValueError as error:
+            raise ValueError(f"{version} 已发布，最新正式版核验待完成。{error}") from error
+    raise ValueError(f"{version} 已发布，最新正式版标记核验待完成，请核对远端状态")
 
 
 def publish(repo, spec, files, commit, oid, latest, author):
@@ -309,10 +400,10 @@ def publish(repo, spec, files, commit, oid, latest, author):
         require(final and not final["draft"] and final["published_at"] and final["id"] == row["id"]
                 and metadata(final) == spec and read_assets(repo, final) == files
                 and repo.ref(ref) == oid, "发布后回读失败，请核对草稿和标签再补跑")
-        if promote:
-            require(repo.latest_version() == version, "最新正式版未指向本次发布，请核对远端状态")
         print(final["html_url"])
     retry(verify_published)
+    if promote:
+        confirm_latest(repo, version)
 
 
 def sync_release(source, target, version, expected, author):
@@ -358,6 +449,17 @@ def preflight(source, version, commit):
     return existing
 
 
+def confirmed_release_tag(source, version, commit, existing):
+    ref = tag_ref(version)
+    if existing is None:
+        # 直接推送提交对象创建轻量标签。已有附注或签名标签沿用预检锁定的原对象。
+        ensure_tag(source, ref, commit)
+    oid = source.ref(ref)
+    require(oid == (existing or commit), "发布标签对象发生变化")
+    require(source.fetch(ref) == oid and tag_commit(oid) == commit, "发布标签未指向锁定提交")
+    return oid
+
+
 def main():
     action = sys.argv[1]
     source = context()
@@ -391,12 +493,12 @@ def main():
         return
 
     folder = Path(sys.argv[2])
-    files = {p.name: p.read_bytes() for p in folder.iterdir()}
+    files = read_build(folder, version)
     verify_files(version, commit, files, new_build=True)
     if not existing:
         require(not row, "同名 Release 存在但标签缺失")
-        ensure_tag(source, tag_ref(version), commit)
-    publish(source, spec, files, commit, existing or commit, not spec["prerelease"], "github-actions[bot]")
+    oid = confirmed_release_tag(source, version, commit, existing)
+    publish(source, spec, files, commit, oid, not spec["prerelease"], "github-actions[bot]")
 
 
 if __name__ == "__main__":

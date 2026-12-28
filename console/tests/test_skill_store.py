@@ -280,7 +280,7 @@ class SkillStoreTests(unittest.TestCase):
         self.assertEqual(self.store.backups()[0]['kind'], 'auto')
         self.assertEqual(list(self.local.glob('.skill-restore-*')), [])
 
-    def test_late_write_to_old_directory_rolls_back_with_edit_intact(self):
+    def test_late_write_to_old_directory_keeps_installed_version_and_original_inode(self):
         self.entry.write_text(self.entry.read_text() + '修改')
         diff = self.store.compare('alpha')
         exchange = skill_store._exchange_paths
@@ -292,11 +292,39 @@ class SkillStoreTests(unittest.TestCase):
                 external.flush()
 
         with self.entry.open('ab') as external, patch.object(skill_store, '_exchange_paths', append_after_install):
-            with self.assertRaisesRegex(SkillError, '旧目录仍有写入'):
+            with self.assertRaisesRegex(SkillError, '回滚未完成') as caught:
                 self.store.restore('alpha', 'release', diff['revision'], diff['sourceRevision'])
-            self.assertTrue(os.path.samestat(self.entry.stat(), os.fstat(external.fileno())))
-        self.assertTrue(self.entry.read_text().endswith('修改late write'))
-        self.assertEqual(self.store.backups()[0]['kind'], 'auto')
+            backup, = self.store.backups()
+            self.assertIn(backup['retained'], str(caught.exception))
+            retained = self.home / backup['retained'] / 'SKILL.md'
+            self.assertTrue(os.path.samestat(retained.stat(), os.fstat(external.fileno())))
+        self.assertTrue(retained.read_text().endswith('修改late write'))
+        self.assertEqual(self.store.detail('alpha')['revision'], diff['sourceRevision'])
+        self.assertEqual(self.store.compare('alpha', backup['id'])['sourceRevision'], diff['revision'])
+
+    def test_failed_install_verification_does_not_roll_back_unverified_old_tree(self):
+        self.entry.write_text(self.entry.read_text() + '原件')
+        diff = self.store.compare('alpha')
+        exchange = skill_store._exchange_paths
+
+        def write_both_sides(fd, name, slot):
+            exchange(fd, name, slot)
+            (self.local / slot / 'note.txt').write_text('旧目录并发写入')
+            self.entry.write_text('新目录并发写入')
+
+        with patch.object(skill_store, '_exchange_paths', side_effect=write_both_sides) as swap:
+            with self.assertRaisesRegex(SkillError, '回滚未完成') as caught:
+                self.store.restore('alpha', 'release', diff['revision'], diff['sourceRevision'])
+        swap.assert_called_once()
+        backup, = self.store.backups()
+        self.assertEqual(backup['kind'], 'auto')
+        self.assertIn(backup['retained'], str(caught.exception))
+        retained = self.home / backup['retained']
+        self.assertEqual((retained / 'note.txt').read_text(), '旧目录并发写入')
+        self.assertTrue((retained / 'SKILL.md').read_text().endswith('原件'))
+        self.assertEqual(self.entry.read_text(), '新目录并发写入')
+        self.assertFalse((self.entry.parent / 'note.txt').exists())
+        self.assertEqual(self.store.compare('alpha', backup['id'])['sourceRevision'], diff['revision'])
 
     def test_write_after_final_read_and_after_return_stays_in_original(self):
         self.entry.write_text(self.entry.read_text() + '本地修改')

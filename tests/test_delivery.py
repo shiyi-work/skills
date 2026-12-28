@@ -158,11 +158,20 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(self.repo.latest, VERSION)
         self.assertFalse(self.repo.row["draft"])
 
-    def test_publication_not_confirmed_if_latest_did_not_advance(self):
-        with patch.object(self.repo, "latest_version", return_value="v1.2.2"), \
-                self.assertRaisesRegex(ValueError, "最新正式版"):
+    def test_latest_can_lag_without_resubmitting_publication(self):
+        with patch.object(self.repo, "latest_version", side_effect=["v1.2.2", "v1.2.2", None, VERSION]):
             self.publish()
         self.assertEqual(self.repo.writes.count("PATCH"), 1)
+        self.assertEqual(self.sleep.call_count, 2)
+        self.assertFalse(self.repo.row["draft"])
+
+    def test_publication_not_confirmed_if_latest_did_not_advance(self):
+        with patch.object(self.repo, "latest_version", return_value="v1.2.2"), \
+                self.assertRaisesRegex(ValueError, "已发布，最新正式版标记核验待完成"):
+            self.publish()
+        self.assertEqual(self.repo.writes.count("PATCH"), 1)
+        self.assertEqual(self.sleep.call_count, 2)
+        self.assertFalse(self.repo.row["draft"])
 
     def test_failed_publish_keeps_draft_without_automatic_second_patch(self):
         api = self.repo.api
@@ -418,6 +427,22 @@ class LocalSyncTests(unittest.TestCase):
         with patch.object(self.target, "push", advance):
             self.assertEqual(delivery.sync_main(self.source, self.target), newer)
         self.assertEqual(self.target.ref(delivery.MAIN), newer)
+
+    def test_release_ref_is_read_back_and_peeled_before_publishing(self):
+        # 首次推送轻量标签，或对预检确认的既有附注标签发布草稿，均须保留原对象。
+        self.push(self.target, self.head, delivery.MAIN)
+        for repo, existing in ((self.target, None), (self.source, self.oid)):
+            with self.subTest(existing=existing):
+                oid = delivery.confirmed_release_tag(repo, VERSION, self.head, existing)
+                self.assertEqual(oid, existing or self.head)
+                self.assertEqual(repo.ref(TAG), oid)
+                delivery.publish(repo, SPEC, artifacts(self.head), self.head, oid, True, AUTHOR)
+                self.assertFalse(repo.row["draft"])
+                self.assertEqual(repo.ref(TAG), oid)
+        with self.assertRaisesRegex(ValueError, "未指向锁定提交"):
+            delivery.confirmed_release_tag(self.source, VERSION, self.base, self.oid)
+        with self.assertRaisesRegex(ValueError, "对象发生变化"):
+            delivery.confirmed_release_tag(self.target, VERSION, self.head, self.oid)
 
     def test_tag_conflict_even_when_the_peeled_commit_matches(self):
         self.push(self.target, self.head, TAG)

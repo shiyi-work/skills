@@ -63,6 +63,8 @@ class PackageReleaseTests(unittest.TestCase):
             "console/.workspace.py": b"local",
             "console/static/.local.js": b"local",
             "console/static/tests/test.js": b"test",
+            "console/static/local.png": b"unlisted image",
+            "console/static/local.json": b"{}",
             "tools/example.py": b"# helper",
         }
         for path, content in {**self.skills, **self.runtime, **excluded}.items():
