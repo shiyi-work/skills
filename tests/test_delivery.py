@@ -352,6 +352,49 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(self.repo.writes, ["POST", "SHA256SUMS"])
 
 
+class WorkflowSyncTests(unittest.TestCase):
+    def setUp(self):
+        # workflow_call 只传版本及锁定提交，GH_TOKEN 由被调用任务提供。
+        self.env = dict(GITHUB_REPOSITORY=delivery.SOURCE, GITHUB_REPOSITORY_ID=str(delivery.IDS[delivery.SOURCE]),
+                        GITHUB_REF=delivery.MAIN, GH_TOKEN="job-only", VERSION=VERSION, COMMIT="c" * 40)
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+        self.enterContext(patch.object(sys, "argv", ["delivery", "sync"]))
+
+    @staticmethod
+    def info(name, visibility="public"):
+        row = dict(id=delivery.IDS[name], full_name=name, visibility=visibility, default_branch="main", archived=False)
+        if name == delivery.SOURCE:
+            row["parent"] = {"id": delivery.IDS[delivery.TARGET]}
+        return json.dumps(row).encode()
+
+    def test_version_workflow_call_needs_only_the_called_jobs_token(self):
+        responses = [self.info(delivery.SOURCE), self.info(delivery.TARGET)]
+        with patch.object(delivery, "run", side_effect=responses) as run, \
+                patch.object(delivery, "sync_release") as verify:
+            delivery.main()
+        verify.assert_called_once()
+        source, target, version, commit = verify.call_args.args
+        self.assertEqual((source.name, target.name), (delivery.SOURCE, delivery.TARGET))
+        self.assertEqual((version, commit), (VERSION, self.env["COMMIT"]))
+        self.assertEqual(run.call_args_list, [
+            call("gh", "api", f"repos/{name}", token="job-only") for name in (delivery.SOURCE, delivery.TARGET)
+        ])
+        with patch.object(delivery, "run", return_value=b"") as read:
+            for repo in (source, target):
+                repo.ref(delivery.MAIN)
+                read.assert_called_with("git", "ls-remote", "--refs", repo.url, delivery.MAIN)
+        self.assertNotIn("GH_TOKEN", delivery.command_env())
+
+    def test_readable_private_target_stops_before_any_git_read(self):
+        responses = [self.info(delivery.SOURCE), self.info(delivery.TARGET, "private")]
+        with patch.object(delivery, "run", side_effect=responses) as run, \
+                patch.object(delivery, "git", side_effect=AssertionError) as git, \
+                self.assertRaisesRegex(ValueError, "可见性"):
+            delivery.main()
+        self.assertEqual(run.call_args_list[-1], call("gh", "api", f"repos/{delivery.TARGET}", token="job-only"))
+        git.assert_not_called()
+
+
 class LocalSyncTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -405,12 +448,12 @@ class LocalSyncTests(unittest.TestCase):
 
     def test_read_only_sync_uses_the_job_token_and_never_writes_the_target(self):
         self.push(self.target, self.head, delivery.MAIN)
-        with patch.dict(os.environ, GH_TOKEN="fixture", VERSION="", COMMIT=""), \
+        with patch.dict(os.environ, VERSION="", COMMIT=""), \
                 patch.object(sys, "argv", ["delivery", "sync"]), \
                 patch.object(delivery, "context", return_value=self.source), \
                 patch.object(delivery, "Repository", return_value=self.target) as repo:
             delivery.main()
-            repo.assert_called_once_with(delivery.TARGET, "fixture")
+            repo.assert_called_once_with(delivery.TARGET, self.source.token)
         self.assertFalse(self.target.writes)
         self.assertIsNone(self.target.ref(TAG))
         self.sleep.assert_not_called()

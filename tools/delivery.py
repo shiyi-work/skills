@@ -505,7 +505,8 @@ def main():
     version = os.environ.get("VERSION", "")
     commit = os.environ.get("COMMIT", "")
     if action == "sync":
-        target = Repository(TARGET, os.environ["GH_TOKEN"])
+        # 被调用任务自带只读令牌。两端 API 复用它确认仓库公开后，Git 才匿名读取引用。
+        target = Repository(TARGET, source.token)
         if version:
             sync_release(source, target, version, commit)
         else:
