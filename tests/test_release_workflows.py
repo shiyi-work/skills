@@ -27,7 +27,7 @@ class WorkflowTests(unittest.TestCase):
     def test_release_uses_the_same_input_commit_for_plan_build_publish_and_mirror(self):
         jobs = workflow("release")["jobs"]
         steps = jobs["prepare"]["steps"]
-        plan = next(s for s in steps if s.get("id") == "plan")
+        plan = next(s for s in jobs["checks"]["steps"] if s.get("id") == "plan")
         build = next(s for s in steps if "package_release.py" in s.get("run", ""))
         publish = next(s for s in jobs["publish"]["steps"] if "delivery.py publish" in s.get("run", ""))
         for step in (plan, build, publish):
@@ -42,26 +42,68 @@ class WorkflowTests(unittest.TestCase):
             'python -I tools/package_release.py "$COMMIT" "$RUNNER_TEMP/release"',
         ])
 
-    def test_pr_and_release_run_same_checks_without_write_tokens(self):
+    def test_pr_and_release_run_same_checks_without_repository_write_access(self):
         pr = workflow("pr-ci")
         release = workflow("release")
         self.assertEqual(set(pr["on"]), {"pull_request", "merge_group"})
         self.assertEqual(pr["jobs"]["checks"]["name"], "Project PR CI")
         self.assertEqual(pr["permissions"], {"contents": "read"})
         self.assertNotIn("secrets.", json.dumps(pr))
-        for job in [pr["jobs"]["checks"], release["jobs"]["prepare"]]:
-            self.assertNotIn("permissions", job)
+        self.assertNotIn("permissions", pr["jobs"]["checks"])
+        self.assertEqual(release["jobs"]["prepare"]["permissions"], {"contents": "read", "id-token": "write"})
+        self.assertEqual(release["jobs"]["checks"]["permissions"], {"contents": "read"})
+        for job in [pr["jobs"]["checks"], release["jobs"]["checks"]]:
             self.assertIn("./.github/actions/check-project", [s.get("uses") for s in job["steps"]])
         composite = (ROOT / ".github/actions/check-project/action.yml").read_text()
         self.assertIn("tools/check_project.py", composite)
         self.assertNotIn("secrets.", composite)
+
+    def test_checks_must_pass_before_the_locked_build_and_upload(self):
+        jobs = workflow("release")["jobs"]
+        checks, prepare = jobs["checks"], jobs["prepare"]
+        self.assertEqual(checks["outputs"], {"build": "${{ steps.plan.outputs.build }}"})
+        check, = [s for s in checks["steps"] if s.get("uses") == "./.github/actions/check-project"]
+        self.assertEqual(check["if"], "steps.plan.outputs.build == 'true'")
+        self.assertNotIn("continue-on-error", json.dumps(checks))
+        self.assertNotIn("S3_ARTIFACT_", json.dumps(checks))
+        self.assertNotIn("check-project", json.dumps(prepare))
+        self.assertEqual(prepare["needs"], "checks")
+        self.assertIn("needs.checks.result == 'success' && needs.checks.outputs.build == 'true'", prepare["if"])
+        self.assertNotIn("||", prepare["if"])
+        self.assertEqual(prepare["steps"][0]["with"]["ref"], "${{ github.sha }}")
+        self.assertEqual(jobs["publish"]["if"], "needs.prepare.result == 'success'")
+
+    def test_existing_release_skips_both_oidc_jobs_but_still_verifies_mirror(self):
+        mirror = workflow("release")["jobs"]["mirror"]
+        self.assertEqual(mirror["needs"], ["checks", "prepare", "publish"])
+        self.assertEqual(" ".join(mirror["if"].split()),
+                         "!cancelled() && needs.checks.result == 'success' && "
+                         "((needs.checks.outputs.build == 'true' && needs.prepare.result == 'success' && "
+                         "needs.publish.result == 'success') || "
+                         "(needs.checks.outputs.build == 'false' && needs.prepare.result == 'skipped' && "
+                         "needs.publish.result == 'skipped'))")
+
+    def test_pr_checks_the_release_transfer_lock_without_aws(self):
+        actions = ROOT / ".github/actions"
+        checks = yaml.load((actions / "check-project/action.yml").read_text(), Loader=yaml.BaseLoader)
+        release = yaml.load((actions / "s3-artifact/action.yml").read_text(), Loader=yaml.BaseLoader)
+        probe, = [s for s in checks["runs"]["steps"] if "s3-artifact/requirements.txt" in s.get("run", "")]
+        installer, = [s for s in release["runs"]["steps"] if s.get("id") == "deps"]
+        self.assertEqual(probe["if"], "github.event_name == 'pull_request' || github.event_name == 'merge_group'")
+        for step in (probe, installer):
+            for option in ("--isolated", "--only-binary=:all:", "--require-hashes", "--target"):
+                self.assertIn(option, step["run"])
+            self.assertNotIn("--no-deps", step["run"])
+        self.assertIn("python -I -S", probe["run"])
+        self.assertIn("import boto3", probe["run"])
+        self.assertNotIn("AWS_", probe["run"])
 
     def test_writes_only_from_main_and_mirror_is_invoked_explicitly(self):
         release, sync = workflow("release"), workflow("sync-main")
         self.assertEqual(set(release["on"]), {"workflow_dispatch"})
         self.assertEqual(set(sync["on"]), {"push", "workflow_call", "workflow_dispatch"})
         self.assertEqual(sync["on"]["push"], {"branches": ["main"]})
-        for flow, job in [(release, "prepare"), (sync, "mirror")]:
+        for flow, job in [(release, "checks"), (release, "prepare"), (sync, "mirror")]:
             self.assertEqual(flow["permissions"], {"contents": "read"})
             guard = flow["jobs"][job]["if"]
             for value in (d.SOURCE, str(d.IDS[d.SOURCE]), d.MAIN):
@@ -73,10 +115,10 @@ class WorkflowTests(unittest.TestCase):
                     if step.get("uses", "").startswith("actions/checkout"):
                         self.assertEqual(step["with"]["persist-credentials"], "false")
         jobs = release["jobs"]
-        self.assertEqual(jobs["publish"]["permissions"], {"contents": "write"})
+        self.assertEqual(jobs["publish"]["permissions"], {"contents": "write", "id-token": "write"})
         self.assertEqual(jobs["publish"]["needs"], "prepare")
         self.assertIn("needs.prepare.outputs.artifact", json.dumps(jobs["publish"]))
-        self.assertEqual(jobs["mirror"]["needs"], ["prepare", "publish"])
+        self.assertEqual(jobs["mirror"]["needs"], ["checks", "prepare", "publish"])
         self.assertEqual(jobs["mirror"]["uses"], "./.github/workflows/sync-main.yml")
         self.assertNotIn("package_release.py", json.dumps(sync))
         self.assertEqual(json.dumps(release).count("package_release.py"), 1)
@@ -84,6 +126,65 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("concurrency", jobs["publish"])
         self.assertNotEqual(sync["jobs"]["mirror"]["concurrency"]["group"], release["concurrency"]["group"])
         self.assertEqual(sync["jobs"]["mirror"]["concurrency"]["queue"], "max")
+
+    def test_publish_downloads_only_the_prepared_s3_object(self):
+        jobs = workflow("release")["jobs"]
+        prepare = jobs["prepare"]
+        upload = next(step for step in prepare["steps"] if step.get("id") == "archive")
+        self.assertEqual(upload["uses"], "./.github/actions/s3-artifact")
+        self.assertEqual(upload["with"]["operation"], "upload")
+        self.assertEqual(upload["with"]["retention-days"], "30")
+        self.assertEqual(prepare["outputs"]["artifact"], "${{ steps.archive.outputs.artifact-id }}")
+        self.assertEqual(prepare["outputs"]["artifact_sha256"], "${{ steps.archive.outputs.artifact-sha256 }}")
+        download, = [step for step in jobs["publish"]["steps"] if step.get("uses") == upload["uses"]]
+        self.assertEqual(download["with"]["operation"], "download")
+        self.assertEqual(download["with"]["artifact-ids"], "${{ needs.prepare.outputs.artifact }}")
+        self.assertEqual(download["with"]["expected-sha256"], "${{ needs.prepare.outputs.artifact_sha256 }}")
+        action = yaml.load((ROOT / ".github/actions/s3-artifact/action.yml").read_text(), Loader=yaml.BaseLoader)
+        self.assertEqual(action["outputs"]["artifact-sha256"]["value"], "${{ steps.transfer.outputs.artifact-sha256 }}")
+        transfer, = [step for step in action["runs"]["steps"] if step.get("id") == "transfer"]
+        self.assertEqual(transfer["env"]["ARTIFACT_SHA256"], "${{ inputs.expected-sha256 }}")
+        self.assertEqual(download["with"]["path"], upload["with"]["path"])
+
+    def test_release_transfers_only_on_manual_main_dispatch(self):
+        release = workflow("release")
+        self.assertEqual(set(release["on"]), {"workflow_dispatch"})
+        manual = "github.event_name == 'workflow_dispatch'"
+        self.assertIn(manual, release["jobs"]["prepare"]["if"])
+        for job in ("prepare", "publish"):
+            step, = [s for s in release["jobs"][job]["steps"] if s.get("uses") == "./.github/actions/s3-artifact"]
+            guard = step["if"]
+            self.assertIn(manual, guard)
+            self.assertNotIn("'push'", guard)
+            self.assertNotIn("||", guard)
+            self.assertIn("github.ref == 'refs/heads/main'", guard)
+
+    def test_transfer_pins_destination_before_assuming_role(self):
+        action = yaml.load((ROOT / ".github/actions/s3-artifact/action.yml").read_text(), Loader=yaml.BaseLoader)
+        steps = action["runs"]["steps"]
+        guard = steps[0]
+        self.assertIn("transfer.py\" --check-context", guard["run"])
+        self.assertIn("ACTIONS_ID_TOKEN_REQUEST_URL", guard["run"])
+        self.assertIn("ACTIONS_ID_TOKEN_REQUEST_TOKEN", guard["run"])
+        oidc, = [s for s in steps if s.get("id") == "oidc"]
+        transfer, = [s for s in steps if s.get("id") == "transfer"]
+        self.assertLess(steps.index(oidc), steps.index(transfer))
+        self.assertEqual(oidc["with"]["output-credentials"], "true")
+        self.assertEqual(oidc["with"]["output-env-credentials"], "false")
+        self.assertEqual(oidc["with"]["role-to-assume"], "${{ inputs.role-arn }}")
+        self.assertEqual(oidc["with"]["aws-region"], "${{ inputs.region }}")
+        for step in (guard, transfer):
+            self.assertEqual(step["env"]["ARTIFACT_BUCKET"], "${{ inputs.bucket }}")
+            self.assertEqual(step["env"]["ARTIFACT_REGION"], "${{ inputs.region }}")
+        for key in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"):
+            output = key.lower().replace("_", "-")
+            self.assertEqual(transfer["env"][key], "${{ steps.oidc.outputs." + output + " }}")
+        jobs = workflow("release")["jobs"]
+        for job in ("prepare", "publish"):
+            step, = [s for s in jobs[job]["steps"] if s.get("uses") == "./.github/actions/s3-artifact"]
+            self.assertEqual(step["with"]["bucket"], "${{ vars.S3_ARTIFACT_BUCKET }}")
+            self.assertEqual(step["with"]["region"], "${{ vars.S3_ARTIFACT_REGION }}")
+            self.assertEqual(step["with"]["role-arn"], "${{ vars.S3_ARTIFACT_ROLE_ARN }}")
 
     def test_mirror_checks_both_manual_and_release_inputs_with_a_bounded_wait(self):
         sync = workflow("sync-main")
